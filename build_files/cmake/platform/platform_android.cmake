@@ -366,6 +366,12 @@ endif()
 #
 # platform_unix.cmake sets this for every other Unix; Android needs it more,
 # because there it is what makes the video codecs link at all.
+# creator_android/GHOST/GPU/draw call __android_log_* unconditionally, so
+# liblog is always needed. Full builds got it transitively via FFmpeg
+# (-landroid above); lite has no FFmpeg and failed the final link with
+# undefined __android_log_print/vprint/write (Shelby fork run #6).
+list(APPEND PLATFORM_LINKLIBS -llog)
+
 set(PLATFORM_SYMBOLS_MAP ${CMAKE_SOURCE_DIR}/source/creator/symbols_unix.map)
 set(PLATFORM_LINKFLAGS_SYMBOL_HIDING "-Wl,--version-script='${PLATFORM_SYMBOLS_MAP}'")
 
