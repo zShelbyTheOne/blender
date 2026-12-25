@@ -115,6 +115,16 @@ jobs:
           # died in 3s on the missing 27.x toolchain. Pin both vars to r30.
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+          # build.py spawns build_apk.sh via `bash -lc`, and that inner
+          # env.sh re-derives the SDK as $HOME/android-sdk, ignoring the
+          # pinned vars — run #4 built Turnip + host tools fine, then
+          # libblender configure died on the missing toolchain under
+          # /home/runner/android-sdk. Symlink so both paths resolve.
+          if [ "$ANDROID_HOME" != "$HOME/android-sdk" ]; then
+            rm -rf "$HOME/android-sdk"
+            ln -s "$ANDROID_HOME" "$HOME/android-sdk"
+          fi
+          test -f "$HOME/android-sdk/ndk/${ANDROID_NDK_VERSION}/build/cmake/android.toolchain.cmake"
 
       - name: Vulkan headers (version from versions.cmake)
         run: |
