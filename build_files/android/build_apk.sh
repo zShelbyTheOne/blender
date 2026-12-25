@@ -70,11 +70,34 @@ fi
 echo "=== [$CONFIG] configure + build libblender.so ==="
 # The nested host_tools sub-build gets no toolchain file and would otherwise
 # fall back to the system default cc, which is below the minimum Blender takes.
-cmake -S . -B "$BUILD" -G Ninja \
+# -C "$FEATURES" is load-bearing: the root CMakeLists includes
+# platform_unix.cmake for Android, never platform_android.cmake, so without
+# the initial-cache preset the target silently configures with Blender's
+# desktop defaults (Cycles/USD/OpenVDB/... ON) even for lite — run #5 of the
+# Shelby fork shipped a full-profile APK from a lite request that way. The
+# host codegen build above already passes -C; the target must too.
+# WITH_COMPILER_SIMD=OFF: default aarch64 SIMD flags target
+# armv8.2-a+dotprod+fp16+lse, which SIGILLs on ARMv8.0 phones (Snapdragon
+# 662 / Moto G30). Keep the NDK arm64-v8a baseline.
+cmake -S . -B "$BUILD" -G Ninja -C "$FEATURES" \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_TOOLCHAIN_FILE" \
   -DANDROID_ABI="$ANDROID_ABI" -DANDROID_PLATFORM="android-$ANDROID_API" \
   -DHOST_C_COMPILER="$ANDROID_HOST_CC" -DHOST_CXX_COMPILER="$ANDROID_HOST_CXX" \
+  -DWITH_COMPILER_SIMD:BOOL=OFF \
   -DBLENDER_ANDROID_CONFIG="$CONFIG" "${ADRENOTOOLS_ARGS[@]}" "${OIDN_ARGS[@]}"
+# Fail in seconds, not after an hour of compiling the wrong profile: the
+# configured cache must match the requested config.
+if [ "$CONFIG" = lite ]; then
+  for _opt in WITH_CYCLES WITH_USD WITH_OPENVDB WITH_MATERIALX WITH_ALEMBIC \
+              WITH_CODEC_FFMPEG WITH_LLVM WITH_COMPILER_SIMD; do
+    if ! grep -q "^${_opt}:BOOL=OFF" "$BUILD/CMakeCache.txt"; then
+      echo "[build_apk] ERROR: lite configure left $_opt enabled:" >&2
+      grep "^${_opt}:" "$BUILD/CMakeCache.txt" >&2 || true
+      exit 1
+    fi
+  done
+  echo "[build_apk] lite profile verified in CMakeCache (Cycles/USD/OpenVDB off)"
+fi
 ninja -C "$BUILD" blender
 # Built separately: nothing links them, the glTF add-on dlopens them. Only the
 # configs that enable the codecs define these targets, so ask ninja first.
