@@ -140,10 +140,13 @@ jobs:
 
       - name: Build APK (${{ inputs.config }}${{ inputs.turnip && ' + Turnip' || '' }})
         run: |
+          # --clean: start from zero (wipe this config's build trees) so no
+          # object from a previous profile can leak in; prebuilt libs,
+          # submodules/LFS and the NDK cache are kept.
           if [ "${{ inputs.turnip }}" = "true" ]; then
-            python3 build_files/android/build.py "${{ inputs.config }}" --turnip
+            python3 build_files/android/build.py "${{ inputs.config }}" --turnip --clean
           else
-            python3 build_files/android/build.py "${{ inputs.config }}"
+            python3 build_files/android/build.py "${{ inputs.config }}" --clean
           fi
           df -h /
 
@@ -154,6 +157,16 @@ jobs:
           SRC="$BUILD_BASE/android_apk_stage_${CFG}${FLAV}/blender-${CFG}${FLAV}.apk"
           DST="blender-${CFG}-shelby-${{ inputs.suffix }}.apk"
           ls -lh "$SRC"
+          # Lite must look lite (~150 MB, ~91 libs). A ~300 MB APK means the
+          # full profile leaked in again (run #5); fail instead of shipping it.
+          if [ "$CFG" = lite ]; then
+            SIZE=$(stat -c%s "$SRC")
+            echo "lite APK size: $SIZE bytes"
+            if [ "$SIZE" -gt 230686720 ]; then
+              echo "ERROR: lite APK over 220 MiB — full profile leaked in" >&2
+              exit 1
+            fi
+          fi
           cp "$SRC" "$DST"
           sha256sum "$DST" | tee "$DST.sha256"
 
