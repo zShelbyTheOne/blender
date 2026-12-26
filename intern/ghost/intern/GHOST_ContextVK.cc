@@ -1959,6 +1959,53 @@ GHOST_TSuccess GHOST_ContextVK::recreateSurface()
 }
 #endif
 
+#if defined(__ANDROID__) && !defined(WITH_GHOST_SDL)
+GHOST_TSuccess GHOST_ContextVK::setAndroidNativeWindow(ANativeWindow *native_window)
+{
+  native_window_ = native_window;
+
+  /* Context not initialized yet: initializeDrawingContext() picks the stored
+   * window up when it creates the first surface. */
+  if (!vulkan_instance.has_value() || !vulkan_instance->device.has_value() ||
+      vulkan_instance->device->vk_device == VK_NULL_HANDLE)
+  {
+    return GHOST_kSuccess;
+  }
+
+  GHOST_InstanceVK &instance_vk = vulkan_instance.value();
+  GHOST_DeviceVK &device_vk = instance_vk.device.value();
+
+  /* Presentation resources retain the native window used to create the surface. */
+  destroySwapchain();
+
+  if (surface_ != VK_NULL_HANDLE) {
+    volk::vkDestroySurfaceKHR(instance_vk.vk_instance, surface_, nullptr);
+    surface_ = VK_NULL_HANDLE;
+  }
+
+  /* Restore the frame used by recreateSwapchain() after destroySwapchain() cleared the vector. */
+  frame_data_.resize(2);
+  render_frame_ = 0;
+  acquired_swapchain_image_index_.reset();
+
+  if (native_window_ == nullptr) {
+    /* Surface destroyed by Android; presentation resumes on the next window. */
+    return GHOST_kSuccess;
+  }
+
+  VkAndroidSurfaceCreateInfoKHR info = {};
+  info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+  info.window = native_window_;
+  VK_CHECK(volk::vkCreateAndroidSurfaceKHR(instance_vk.vk_instance, &info, nullptr, &surface_),
+           GHOST_kFailure);
+
+  const bool use_hdr_swapchain = hdr_info_ &&
+                                 (hdr_info_->wide_gamut_enabled || hdr_info_->hdr_enabled) &&
+                                 device_vk.use_vk_ext_swapchain_colorspace;
+  return recreateSwapchain(use_hdr_swapchain);
+}
+#endif
+
 std::vector<const char *> GHOST_ContextVK::getPlatformSpecificSurfaceExtensions() const
 {
   std::vector<const char *> extensions;
