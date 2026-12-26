@@ -164,7 +164,7 @@ fi
 
 # USD finds its file-format plugins through the plugInfo.json files here, so
 # without them the importers and exporters are built but never register.
-if [ -d "$LIBDIR/usd/plugin/usd" ]; then
+if [ "$CONFIG" != lite ] && [ -d "$LIBDIR/usd/plugin/usd" ]; then
   mkdir -p "$PAYLOAD/datafiles/usd"
   cp -R "$LIBDIR/usd/plugin/usd/." "$PAYLOAD/datafiles/usd/"
   echo "[apk] bundled USD plugin resources"
@@ -193,6 +193,18 @@ if grep -q "set(WITH_CYCLES ON" "$REPO_ROOT/build_files/android/android_features
   echo "[apk] bundled the Cycles add-on"
 fi
 cp -R "$LIBDIR/python/lib/python3.13" "$PAYLOAD/python/lib/python3.13"
+
+# Lite drops USD/MaterialX/OSL at configure time, but the prebuilt Python
+# still carries their modules (pxr alone is ~105MB) and the JNI seeding
+# below copies every payload .so, dragging libusd_ms and friends into the
+# APK (run #8 of the Shelby fork: lite binary, 208MB / 150 libs). Prune
+# them here so a lite APK actually looks lite.
+if [ "$CONFIG" = lite ]; then
+  rm -rf "$PAYLOAD/python/lib/python3.13/site-packages/pxr" \
+         "$PAYLOAD/python/lib/python3.13/site-packages/MaterialX" \
+         "$PAYLOAD/python/lib/python3.13/site-packages/oslquery"
+  echo "[apk] lite: pruned pxr/MaterialX/oslquery from the Python payload"
+fi
 
 # Extensions are not part of the source tree; a desktop install ships the empty
 # extensions/system directory and the user fetches the rest from
