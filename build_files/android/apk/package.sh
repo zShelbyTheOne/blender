@@ -378,6 +378,18 @@ if ! grep -aq 'org/libsdl/app/SDLActivity' "$STAGE/dex/classes.dex"; then
   exit 1
 fi
 echo "[apk] classes.dex: $(stat -c%s "$STAGE/dex/classes.dex") bytes (SDLActivity present)"
+# BlenderActivity (NativeActivity) declares JNI natives implemented in
+# GHOST_AndroidMain.cc; if the SDL GHOST backend wins the elseif chain in
+# intern/ghost, libblender.so ships without them and the app dies at
+# startup with UnsatisfiedLinkError: nativeSetLogPath (run #10). Fail the
+# packaging instead of shipping that APK again.
+for _sym in Java_org_blender_blender_BlenderActivity_nativeSetLogPath ANativeActivity_onCreate; do
+  if ! grep -aq "$_sym" "$JNI/libblender.so"; then
+    echo "[apk] ERROR: libblender.so is missing $_sym (GHOST Android backend not linked?)" >&2
+    exit 1
+  fi
+done
+echo "[apk] libblender.so JNI natives present (nativeSetLogPath, ANativeActivity_onCreate)"
 
 echo "[apk] compiling resources (launcher icon)"
 RES_SRC="$SCRIPT_DIR/app/src/main/res"
