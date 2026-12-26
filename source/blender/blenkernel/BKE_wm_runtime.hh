@@ -279,6 +279,29 @@ struct WindowRuntime {
     Button hover = Button::None;
   } modifier_wheel;
 
+  /** Floating mouse square: left/right click squares over a letters rectangle, in a frame.
+   * Shelby's design (26/12/2026): no text, native mouse icons, the rectangle opens a sliding
+   * 5x3 alphabetical letter grid that fires with the modifier wheel's latched modifiers. */
+  struct MouseSquare {
+    enum class Part { None, Left, Right, Rect, Frame, Letter };
+    struct Contact {
+      uint64_t device, id;
+      Part part;
+      int letter = -1;
+      float start[2];
+      float origin[2];
+      float scroll0 = 0.0f;
+      bool moved = false;
+    };
+    bool enabled = false;
+    bool letters_open = false;
+    /** Frame bottom-left in window pixels, -1 until first placed. */
+    float pos[2] = {-1.0f, -1.0f};
+    float scroll = 0.0f;
+    uint32_t held_buttons = 0;
+    Vector<Contact> contacts;
+  } mouse_square;
+
   /** Hardware modifiers are independent of the modifier wheel's latched keys. */
   uint8_t physical_modifiers = 0;
 
