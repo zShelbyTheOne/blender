@@ -25,6 +25,7 @@
 #include "BKE_wm_runtime.hh"
 
 #include "GHOST_ISystem.hh"
+#include "GPU_immediate.hh"
 #include "GHOST_IWindow.hh"
 #include "GPU_state.hh"
 
@@ -43,6 +44,20 @@ namespace blender {
 
 using Wheel = bke::WindowRuntime::ModifierWheel;
 using Button = Wheel::Button;
+
+/* Mouse square, defined below with the drawing code. */
+static bool square_contact(wmWindow *win,
+                           uint64_t device,
+                           uint64_t id,
+                           GHOST_TTouchPhase phase,
+                           const int xy[2]);
+static void square_draw(wmWindow *win);
+static bke::WindowRuntime::MouseSquare::Part square_hit_test(wmWindow *win,
+                                                             const int xy[2],
+                                                             int *r_letter);
+static void square_send_mouse(wmWindow *win,
+                              bke::WindowRuntime::MouseSquare::Part part,
+                              bool press);
 
 static constexpr float wheel_scale = 0.9f;
 
@@ -145,13 +160,19 @@ static Button wheel_hit_test(const Wheel &wheel, const int xy[2])
 static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
 {
   wmWindow *win = static_cast<wmWindow *>(user_data);
-  if (!win || !win->runtime->modifier_wheel.enabled) {
+  if (!win || (!win->runtime->modifier_wheel.enabled &&
+               !win->runtime->mouse_square.enabled))
+  {
     return false;
   }
   wm_cursor_position_from_ghost_client_coords(win, &x, &y);
   wheel_clamp(win);
   const int xy[2] = {x, y};
-  return wheel_hit_test(win->runtime->modifier_wheel, xy) != Button::None;
+  if (wheel_hit_test(win->runtime->modifier_wheel, xy) != Button::None) {
+    return true;
+  }
+  int letter = -1;
+  return square_hit_test(win, xy, &letter) != bke::WindowRuntime::MouseSquare::Part::None;
 }
 
 void wm_modifier_wheel_init(wmWindow *win)
@@ -160,6 +181,7 @@ void wm_modifier_wheel_init(wmWindow *win)
   if (!wheel.initialized) {
 #ifdef __ANDROID__
     wheel.enabled = true;
+    win->runtime->mouse_square.enabled = true;
 #endif
     wheel.initialized = true;
     win->runtime->physical_modifiers = win->runtime->eventstate->modifier;
@@ -300,6 +322,16 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
   Wheel &wheel = win->runtime->modifier_wheel;
   wm_event_modifier_wheel_set(win, 0, time);
   wheel.contacts.clear();
+  auto &square = win->runtime->mouse_square;
+  if (square.held_buttons & 1u) {
+    square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Left, false);
+  }
+  if (square.held_buttons & 2u) {
+    square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Right, false);
+  }
+  square.held_buttons = 0;
+  square.contacts.clear();
+  square.letters_open = false;
   wheel.hover = Button::None;
   wheel.pointer_buttons = 0;
   wheel.pen_down = false;
@@ -317,7 +349,9 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     const auto &touch = *static_cast<const GHOST_TEventTouchData *>(data);
     int xy[2] = {touch.x, touch.y};
     wm_cursor_position_from_ghost_client_coords(win, &xy[0], &xy[1]);
-    wheel_contact(win, touch.device_id, touch.contact_id, false, touch.phase, xy, time);
+    if (!square_contact(win, touch.device_id, touch.contact_id, touch.phase, xy)) {
+      wheel_contact(win, touch.device_id, touch.contact_id, false, touch.phase, xy, time);
+    }
     return true;
   }
   if (type == GHOST_kEventCursorHoverClear) {
@@ -495,10 +529,422 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
   }
 }
 
+
+/* -------------------------------------------------------------------- */
+/** \name Mouse square (Shelby, 26/12/2026)
+ *
+ * Floating frame with two click squares (native MOUSE_LMB/RMB icons, no text)
+ * over a rectangle that opens a sliding 5x3 alphabetical letter grid. Letters
+ * fire with the modifier wheel's latched Ctrl/Alt/Shift and the grid closes.
+ * Repositions like the wheel (drag the frame, or drag the rectangle; tap the
+ * rectangle to open/close) and keeps its place for the session. No scroll
+ * wheel: zoom stays two fingers, as approved.
+ * \{ */
+
+using Square = bke::WindowRuntime::MouseSquare;
+using SquarePart = Square::Part;
+
+static constexpr int square_letter_count = 29; /* A-Z, Tab, Esc, Del. */
+static constexpr int square_cols_visible = 5;
+static constexpr int square_rows = 3;
+
+static float square_unit()
+{
+  return UI_UNIT_X * wheel_scale;
+}
+
+static float2 square_frame_size()
+{
+  const float u = square_unit();
+  return {5.4f * u, 4.8f * u};
+}
+
+static void square_clamp(wmWindow *win)
+{
+  Square &square = win->runtime->mouse_square;
+  const int2 size = WM_window_native_pixel_size(win);
+  const float2 frame = square_frame_size();
+  if (square.pos[0] < 0.0f) {
+    square.pos[0] = size[0] - frame.x - square_unit();
+    square.pos[1] = square_unit();
+  }
+  for (int i = 0; i < 2; i++) {
+    const float extent = i == 0 ? frame.x : frame.y;
+    square.pos[i] = std::clamp(square.pos[i], 0.0f, std::max(0.0f, size[i] - extent));
+  }
+}
+
+struct SquareLayout {
+  rctf frame, left, right, rect, panel;
+  float cell, gap, pad;
+};
+
+static SquareLayout square_layout(wmWindow *win)
+{
+  square_clamp(win);
+  const Square &square = win->runtime->mouse_square;
+  const float u = square_unit();
+  const float pad = 0.35f * u, gap = 0.3f * u;
+  const float2 size = square_frame_size();
+  const float x = square.pos[0], y = square.pos[1];
+  const float rect_h = 1.75f * u;
+  const float button_y0 = y + pad + rect_h + gap;
+  SquareLayout layout;
+  layout.pad = pad;
+  layout.gap = gap;
+  layout.frame = {x, x + size.x, y, y + size.y};
+  layout.left = {x + pad, x + size.x * 0.5f - gap * 0.5f, button_y0, y + size.y - pad};
+  layout.right = {x + size.x * 0.5f + gap * 0.5f, x + size.x - pad, button_y0, y + size.y - pad};
+  layout.rect = {x + pad, x + size.x - pad, y + pad, y + pad + rect_h};
+  /* Letter panel glued above the square, right edges aligned; below if no room. */
+  layout.cell = 1.5f * u;
+  const float panel_w = square_cols_visible * layout.cell +
+                        (square_cols_visible - 1) * 0.18f * u + 2.0f * pad;
+  const float panel_h = square_rows * layout.cell + (square_rows - 1) * 0.18f * u + 2.0f * pad;
+  const int2 win_size = WM_window_native_pixel_size(win);
+  float panel_x = layout.frame.xmax - panel_w;
+  panel_x = std::clamp(panel_x, 0.0f, std::max(0.0f, win_size[0] - panel_w));
+  float panel_y = layout.frame.ymax + gap;
+  if (panel_y + panel_h > win_size[1]) {
+    panel_y = std::max(0.0f, layout.frame.ymin - gap - panel_h);
+  }
+  layout.panel = {panel_x, panel_x + panel_w, panel_y, panel_y + panel_h};
+  return layout;
+}
+
+static bool square_rect_contains(const rctf &rect, const int xy[2])
+{
+  return xy[0] >= rect.xmin && xy[0] <= rect.xmax && xy[1] >= rect.ymin && xy[1] <= rect.ymax;
+}
+
+static float square_scroll_max(const SquareLayout &layout)
+{
+  const int cols = (square_letter_count + square_rows - 1) / square_rows;
+  const float step = layout.cell + 0.18f * square_unit();
+  const float total = cols * step - 0.18f * square_unit();
+  const float visible = square_cols_visible * step - 0.18f * square_unit();
+  return std::max(0.0f, total - visible);
+}
+
+/** Letter index at a point in the open panel, or -1. Column-major, alphabetical. */
+static int square_letter_at(wmWindow *win, const SquareLayout &layout, const int xy[2])
+{
+  const Square &square = win->runtime->mouse_square;
+  if (!square_rect_contains(layout.panel, xy)) {
+    return -1;
+  }
+  const float step = layout.cell + 0.18f * square_unit();
+  const float local_x = xy[0] - (layout.panel.xmin + layout.pad) + square.scroll;
+  const float local_y = layout.panel.ymax - layout.pad - xy[1];
+  const int col = int(local_x / step);
+  const int row = int(local_y / step);
+  if (col < 0 || row < 0 || row >= square_rows) {
+    return -1;
+  }
+  if (local_x - col * step > layout.cell || local_y - row * step > layout.cell) {
+    return -1;
+  }
+  const int index = col * square_rows + row;
+  return index < square_letter_count ? index : -1;
+}
+
+static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
+{
+  const Square &square = win->runtime->mouse_square;
+  *r_letter = -1;
+  if (!square.enabled) {
+    return SquarePart::None;
+  }
+  const SquareLayout layout = square_layout(win);
+  if (square.letters_open && square_rect_contains(layout.panel, xy)) {
+    *r_letter = square_letter_at(win, layout, xy);
+    return SquarePart::Letter;
+  }
+  if (square_rect_contains(layout.left, xy)) {
+    return SquarePart::Left;
+  }
+  if (square_rect_contains(layout.right, xy)) {
+    return SquarePart::Right;
+  }
+  if (square_rect_contains(layout.rect, xy)) {
+    return SquarePart::Rect;
+  }
+  if (square_rect_contains(layout.frame, xy)) {
+    return SquarePart::Frame;
+  }
+  return SquarePart::None;
+}
+
+static void square_send_mouse(wmWindow *win, const SquarePart part, const bool press)
+{
+  wmEvent event = *win->runtime->eventstate;
+  event.type = part == SquarePart::Left ? LEFTMOUSE : RIGHTMOUSE;
+  event.val = press ? KM_PRESS : KM_RELEASE;
+  event.flag = eWM_EventFlag(0);
+  event.utf8_buf[0] = '\0';
+  WM_event_add(win, &event);
+}
+
+static void square_send_letter(wmWindow *win, const int index)
+{
+  wmEventType type;
+  if (index < 26) {
+    type = wmEventType(EVT_AKEY + index);
+  }
+  else if (index == 26) {
+    type = EVT_TABKEY;
+  }
+  else if (index == 27) {
+    type = EVT_ESCKEY;
+  }
+  else {
+    type = EVT_DELKEY;
+  }
+  /* Copying the event state carries the cursor position and the modifier
+   * wheel's latched Ctrl/Alt/Shift into the key event. */
+  wmEvent event = *win->runtime->eventstate;
+  event.type = type;
+  event.flag = eWM_EventFlag(0);
+  event.utf8_buf[0] = '\0';
+  event.val = KM_PRESS;
+  WM_event_add(win, &event);
+  event.val = KM_RELEASE;
+  WM_event_add(win, &event);
+}
+
+static bool square_contact(wmWindow *win,
+                           const uint64_t device,
+                           const uint64_t id,
+                           const GHOST_TTouchPhase phase,
+                           const int xy[2])
+{
+  Square &square = win->runtime->mouse_square;
+  int index = -1;
+  for (const int i : square.contacts.index_range()) {
+    if (square.contacts[i].device == device && square.contacts[i].id == id) {
+      index = i;
+      break;
+    }
+  }
+  if (phase == GHOST_TTouchPhase::Down) {
+    int letter = -1;
+    const SquarePart part = square_hit_test(win, xy, &letter);
+    if (part == SquarePart::None) {
+      return false;
+    }
+    if (index != -1) {
+      square.contacts.remove_and_reorder(index);
+    }
+    Square::Contact contact;
+    contact.device = device;
+    contact.id = id;
+    contact.part = part;
+    contact.letter = letter;
+    contact.start[0] = float(xy[0]);
+    contact.start[1] = float(xy[1]);
+    contact.origin[0] = square.pos[0];
+    contact.origin[1] = square.pos[1];
+    contact.scroll0 = square.scroll;
+    square.contacts.append(contact);
+    if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
+      square.held_buttons |= part == SquarePart::Left ? 1u : 2u;
+      square_send_mouse(win, part, true);
+    }
+    wheel_redraw(win);
+    return true;
+  }
+  if (index == -1) {
+    return false;
+  }
+  Square::Contact &contact = square.contacts[index];
+  const float dx = xy[0] - contact.start[0], dy = xy[1] - contact.start[1];
+  const float threshold = 5.0f * UI_SCALE_FAC;
+  contact.moved |= dx * dx + dy * dy > threshold * threshold;
+  if (phase == GHOST_TTouchPhase::Motion && contact.moved) {
+    if (ELEM(contact.part, SquarePart::Frame, SquarePart::Rect)) {
+      square.pos[0] = contact.origin[0] + dx;
+      square.pos[1] = contact.origin[1] + dy;
+      square_clamp(win);
+    }
+    else if (contact.part == SquarePart::Letter) {
+      const SquareLayout layout = square_layout(win);
+      square.scroll = std::clamp(contact.scroll0 - dx, 0.0f, square_scroll_max(layout));
+    }
+  }
+  if (ELEM(phase, GHOST_TTouchPhase::Up, GHOST_TTouchPhase::Cancel)) {
+    const SquarePart part = contact.part;
+    const int letter = contact.letter;
+    const bool tap = phase == GHOST_TTouchPhase::Up && !contact.moved;
+    square.contacts.remove_and_reorder(index);
+    if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
+      square.held_buttons &= ~(part == SquarePart::Left ? 1u : 2u);
+      square_send_mouse(win, part, false);
+    }
+    else if (tap && part == SquarePart::Rect) {
+      square.letters_open = !square.letters_open;
+      square.scroll = 0.0f;
+    }
+    else if (tap && part == SquarePart::Letter && letter >= 0) {
+      square.letters_open = false;
+      square_send_letter(win, letter);
+    }
+  }
+  wheel_redraw(win);
+  return true;
+}
+
+static void square_draw_box(const rctf &rect, const float fill[4], const float outline[4], float radius)
+{
+  ui::draw_roundbox_corner_set(ui::CNR_ALL);
+  ui::draw_roundbox_4fv_ex(&rect, fill, nullptr, 0.0f, outline, UI_SCALE_FAC, radius);
+}
+
+/** Keyboard glyph for the letters rectangle, drawn as shapes in the wheel's style. */
+static void square_draw_keyboard_glyph(const rctf &rect, const uchar color[4])
+{
+  float col[4];
+  rgba_uchar_to_float(col, color);
+  const float cx = BLI_rctf_cent_x(&rect), cy = BLI_rctf_cent_y(&rect);
+  const float w = 1.7f * square_unit(), h = 1.05f * square_unit();
+  const rctf body = {cx - w * 0.5f, cx + w * 0.5f, cy - h * 0.5f, cy + h * 0.5f};
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  immUniformColor4fv(col);
+  /* Outline. */
+  immBegin(GPU_PRIM_LINES, 8);
+  immVertex2f(pos, body.xmin, body.ymin);
+  immVertex2f(pos, body.xmax, body.ymin);
+  immVertex2f(pos, body.xmax, body.ymin);
+  immVertex2f(pos, body.xmax, body.ymax);
+  immVertex2f(pos, body.xmax, body.ymax);
+  immVertex2f(pos, body.xmin, body.ymax);
+  immVertex2f(pos, body.xmin, body.ymax);
+  immVertex2f(pos, body.xmin, body.ymin);
+  immEnd();
+  /* Key dots: two rows of four, plus a space bar. */
+  const float dot = 0.11f * square_unit();
+  immBegin(GPU_PRIM_TRIS, 9 * 6);
+  for (int row = 0; row < 2; row++) {
+    for (int i = 0; i < 4; i++) {
+      const float kx = body.xmin + w * (0.16f + 0.225f * i);
+      const float ky = body.ymax - h * (0.28f + 0.30f * row);
+      immVertex2f(pos, kx - dot, ky - dot);
+      immVertex2f(pos, kx + dot, ky - dot);
+      immVertex2f(pos, kx + dot, ky + dot);
+      immVertex2f(pos, kx - dot, ky - dot);
+      immVertex2f(pos, kx + dot, ky + dot);
+      immVertex2f(pos, kx - dot, ky + dot);
+    }
+  }
+  const float bar_y = body.ymin + h * 0.16f;
+  immVertex2f(pos, cx - w * 0.28f, bar_y - dot * 0.7f);
+  immVertex2f(pos, cx + w * 0.28f, bar_y - dot * 0.7f);
+  immVertex2f(pos, cx + w * 0.28f, bar_y + dot * 0.7f);
+  immVertex2f(pos, cx - w * 0.28f, bar_y - dot * 0.7f);
+  immVertex2f(pos, cx + w * 0.28f, bar_y + dot * 0.7f);
+  immVertex2f(pos, cx - w * 0.28f, bar_y + dot * 0.7f);
+  immEnd();
+  immUnbindProgram();
+}
+
+static int square_letter_icon(const int index)
+{
+  if (index < 26) {
+    return ICON_EVENT_A + index;
+  }
+  return index == 26 ? ICON_EVENT_TAB : index == 27 ? ICON_EVENT_ESC : ICON_EVENT_DEL;
+}
+
+static void square_draw(wmWindow *win)
+{
+  Square &square = win->runtime->mouse_square;
+  if (!square.enabled) {
+    return;
+  }
+  const SquareLayout layout = square_layout(win);
+  const uiWidgetColors &colors = ui::theme::theme_get()->tui.wcol_toolbar_item;
+  float frame_fill[4], fill[4], outline[4];
+  rgba_uchar_to_float(frame_fill, colors.inner);
+  frame_fill[3] = 0.92f;
+  for (int i = 0; i < 3; i++) {
+    frame_fill[i] *= 0.55f;
+  }
+  rgba_uchar_to_float(outline, colors.outline);
+  const float u = square_unit();
+
+  GPU_blend(GPU_BLEND_ALPHA);
+  square_draw_box(layout.frame, frame_fill, outline, 0.45f * u);
+
+  const struct {
+    rctf rect;
+    SquarePart part;
+    int icon;
+  } buttons[] = {
+      {layout.left, SquarePart::Left, ICON_MOUSE_LMB},
+      {layout.right, SquarePart::Right, ICON_MOUSE_RMB},
+  };
+  for (const auto &button : buttons) {
+    const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
+    rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
+    square_draw_box(button.rect, fill, outline, 0.35f * u);
+    wheel_draw_icon(button.icon,
+                    BLI_rctf_cent_x(&button.rect),
+                    BLI_rctf_cent_y(&button.rect),
+                    1.7f * u,
+                    held ? colors.text_sel : colors.text,
+                    held);
+  }
+
+  rgba_uchar_to_float(fill, square.letters_open ? colors.inner_sel : colors.inner);
+  square_draw_box(layout.rect, fill, outline, 0.35f * u);
+  square_draw_keyboard_glyph(layout.rect,
+                             square.letters_open ? colors.text_sel : colors.text);
+
+  if (square.letters_open) {
+    square_draw_box(layout.panel, frame_fill, outline, 0.45f * u);
+    const float step = layout.cell + 0.18f * u;
+    GPU_scissor_test(true);
+    GPU_scissor(int(layout.panel.xmin),
+                int(layout.panel.ymin),
+                int(BLI_rctf_size_x(&layout.panel)),
+                int(BLI_rctf_size_y(&layout.panel)));
+    for (int index = 0; index < square_letter_count; index++) {
+      const int col = index / square_rows;
+      const int row = index % square_rows;
+      const float cell_x = layout.panel.xmin + layout.pad + col * step - square.scroll;
+      const float cell_y = layout.panel.ymax - layout.pad - (row + 1) * layout.cell -
+                           row * 0.18f * u;
+      const rctf cell = {cell_x, cell_x + layout.cell, cell_y, cell_y + layout.cell};
+      if (cell.xmax < layout.panel.xmin || cell.xmin > layout.panel.xmax) {
+        continue;
+      }
+      bool pressed = false;
+      for (const Square::Contact &contact : square.contacts) {
+        pressed |= contact.part == SquarePart::Letter && contact.letter == index &&
+                   !contact.moved;
+      }
+      rgba_uchar_to_float(fill, pressed ? colors.inner_sel : colors.inner);
+      square_draw_box(cell, fill, outline, 0.3f * u);
+      wheel_draw_icon(square_letter_icon(index),
+                      BLI_rctf_cent_x(&cell),
+                      BLI_rctf_cent_y(&cell),
+                      1.05f * u,
+                      pressed ? colors.text_sel : colors.text,
+                      pressed);
+    }
+    GPU_scissor_test(false);
+  }
+  GPU_blend(GPU_BLEND_NONE);
+}
+
+/** \} */
+
 void wm_modifier_wheel_draw(wmWindow *win)
 {
   const Wheel &wheel = win->runtime->modifier_wheel;
   if (!wheel.enabled) {
+    square_draw(win);
     return;
   }
   wheel_clamp(win);
@@ -521,6 +967,7 @@ void wm_modifier_wheel_draw(wmWindow *win)
     }
   }
   GPU_blend(GPU_BLEND_NONE);
+  square_draw(win);
 }
 
 static wmOperatorStatus modifier_wheel_toggle_exec(bContext *C, wmOperator * /*op*/)
