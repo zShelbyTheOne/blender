@@ -153,6 +153,13 @@ class GHOST_SystemAndroid : public GHOST_System {
   /* Release the three-finger pan, if one is running. */
   void touchEndPan();
   void touchCancelPending();
+  /* Finger contact claimed by the window's touch-capture callback (the modifier
+   * wheel): it is reported as GHOST touch events only, never emulated as mouse
+   * input, matching the SDL backend. Without this the wheel only ever saw the
+   * delayed emulated button, so taps highlighted instead of activating and
+   * dragging the handle jumped by the touch slop. */
+  bool touch_captured_ = false;
+  int32_t touch_captured_id_ = -1;
   bool touch_pending_;          /* Finger down, button not decided yet. */
   bool touch_button_down_;      /* A button was emitted and is still held. */
   GHOST_TButton touch_button_;  /* Which button was emitted. */
