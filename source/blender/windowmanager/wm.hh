@@ -150,6 +150,20 @@ bool wm_virtual_keyboard_ghost_event(wmWindowManager *wm,
                                      const void *customdata);
 /** Drop the keyboard when the window it is drawn into goes away. */
 void wm_virtual_keyboard_window_close(wmWindow *win);
+/** Text bar (bar mode) is open on this window, so the phone IME is or was up. */
+bool wm_virtual_keyboard_bar_open(const wmWindow *win);
+/** Point is on the open text bar: GHOST must capture this touch for the bar. */
+bool wm_virtual_keyboard_bar_capture(const wmWindow *win, const int xy[2]);
+/**
+ * Route a captured GHOST touch to the text bar. Phase: 0 down, 1 motion, 2 up, 3 cancel
+ * (GHOST_TTouchPhase order). Returns true when the bar owns the contact.
+ */
+bool wm_virtual_keyboard_bar_touch(wmWindowManager *wm,
+                                   wmWindow *win,
+                                   uint64_t device,
+                                   uint64_t id,
+                                   int phase,
+                                   const int xy[2]);
 
 /**
  * Initialize operator properties.
