@@ -351,6 +351,14 @@ extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativ
   }
 }
 
+extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativeOnModifier(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint modifier, jboolean down)
+{
+  if (GHOST_SystemAndroid *system = android_system_if_ready()) {
+    system->handleModifier(modifier, down);
+  }
+}
+
 extern "C" void android_main(struct android_app *app)
 {
   ghost_android_open_log(app);
