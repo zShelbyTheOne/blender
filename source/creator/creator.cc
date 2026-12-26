@@ -322,6 +322,13 @@ void main_python_exit()
 extern "C" int GHOST_HACK_getFirstFile(char buf[]);
 #endif
 
+#ifdef WITH_GHOST_ANDROID
+namespace blender {
+/* Defined in GHOST_AndroidMain.cc: stores C for the android_main loop. */
+void GHOST_androidfinalize(bContext *C);
+}  // namespace blender
+#endif
+
 /**
  * Blender's main function responsibilities are:
  * - setup subsystems.
@@ -679,7 +686,16 @@ int main(int argc,
     /* Shows the splash as needed. */
     WM_init_splash_on_startup(C);
 
+#ifdef WITH_GHOST_ANDROID
+    /* NativeActivity owns the frame loop (android_main in
+     * GHOST_AndroidMain.cc): run init once, hand the context back, and
+     * return instead of entering the desktop WM_main loop. */
+    WM_main_entry(C);
+    GHOST_androidfinalize(C);
+    return 0;
+#else
     WM_main(C);
+#endif
   }
   /* Neither #WM_exit, #WM_main return, this quiets CLANG's `unreachable-code-return` warning. */
   BLI_assert_unreachable();
