@@ -22,6 +22,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <atomic>
 #include <vector>
 
 /* Route Blender's stdout/stderr to logcat (tag "blender") so init/errors are
@@ -357,6 +358,23 @@ extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativ
   if (GHOST_SystemAndroid *system = android_system_if_ready()) {
     system->handleModifier(modifier, down);
   }
+}
+
+/* Height in pixels the phone IME covers at the bottom of the window, reported by
+ * BlenderActivity's WindowInsets listener. Floating native controls (mouse square,
+ * text bar) lift above it instead of hiding behind the keyboard. 0 = IME down or
+ * not reported yet. */
+static std::atomic<int> g_ime_bottom_px{0};
+
+extern "C" int GHOST_android_ime_bottom_px()
+{
+  return g_ime_bottom_px.load();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativeOnImeInset(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint bottom_px)
+{
+  g_ime_bottom_px.store(bottom_px > 0 ? int(bottom_px) : 0);
 }
 
 extern "C" void android_main(struct android_app *app)
