@@ -37,6 +37,7 @@
 #include "WM_types.hh"
 #include "wm_event_system.hh"
 #include "wm_event_types.hh"
+#include "wm.hh"
 #include "wm_modifier_wheel.hh"
 #include "wm_window.hh"
 
@@ -161,13 +162,18 @@ static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
 {
   wmWindow *win = static_cast<wmWindow *>(user_data);
   if (!win || (!win->runtime->modifier_wheel.enabled &&
-               !win->runtime->mouse_square.enabled))
+               !win->runtime->mouse_square.enabled && !wm_virtual_keyboard_bar_open(win)))
   {
     return false;
   }
   wm_cursor_position_from_ghost_client_coords(win, &x, &y);
   wheel_clamp(win);
   const int xy[2] = {x, y};
+  /* The text bar too: without capture its drags fell through as emulated
+   * middle-button orbiting and its tap only reported on release. */
+  if (wm_virtual_keyboard_bar_capture(win, xy)) {
+    return true;
+  }
   if (wheel_hit_test(win->runtime->modifier_wheel, xy) != Button::None) {
     return true;
   }
@@ -349,7 +355,10 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     const auto &touch = *static_cast<const GHOST_TEventTouchData *>(data);
     int xy[2] = {touch.x, touch.y};
     wm_cursor_position_from_ghost_client_coords(win, &xy[0], &xy[1]);
-    if (!square_contact(win, touch.device_id, touch.contact_id, touch.phase, xy)) {
+    if (!wm_virtual_keyboard_bar_touch(
+            wm, win, touch.device_id, touch.contact_id, int(touch.phase), xy) &&
+        !square_contact(win, touch.device_id, touch.contact_id, touch.phase, xy))
+    {
       wheel_contact(win, touch.device_id, touch.contact_id, false, touch.phase, xy, time);
     }
     return true;
@@ -560,6 +569,28 @@ static float2 square_frame_size()
   return {5.4f * u, 4.8f * u};
 }
 
+#ifdef __ANDROID__
+extern "C" int GHOST_android_ime_bottom_px();
+#endif
+
+/** Bottom strip the phone IME covers while the text bar is open. Exact height is
+ * reported from Java WindowInsets through JNI; unreported falls back to a
+ * conservative 45% of the window height. Zero when the bar is closed, so the
+ * square is never displaced without the keyboard. */
+static float square_ime_zone(wmWindow *win, const int2 size)
+{
+  if (!wm_virtual_keyboard_bar_open(win)) {
+    return 0.0f;
+  }
+#ifdef __ANDROID__
+  const int reported = GHOST_android_ime_bottom_px();
+  if (reported > 0) {
+    return float(reported);
+  }
+#endif
+  return 0.45f * float(size[1]);
+}
+
 static void square_clamp(wmWindow *win)
 {
   Square &square = win->runtime->mouse_square;
@@ -569,10 +600,30 @@ static void square_clamp(wmWindow *win)
     square.pos[0] = size[0] - frame.x - square_unit();
     square.pos[1] = square_unit();
   }
-  for (int i = 0; i < 2; i++) {
-    const float extent = i == 0 ? frame.x : frame.y;
-    square.pos[i] = std::clamp(square.pos[i], 0.0f, std::max(0.0f, size[i] - extent));
+  /* The square is born bottom-right, exactly where the phone IME opens over
+   * it: lift it above the keyboard while the text bar is open, and put it back
+   * when the bar closes unless the user dragged it while lifted. Nothing hid
+   * the square in code; it was drawn and captured behind the IME window. */
+  const float ime_zone = square_ime_zone(win, size);
+  if (ime_zone > 0.0f && !square.lifted && square.pos[1] < ime_zone) {
+    square.saved_pos[0] = square.pos[0];
+    square.saved_pos[1] = square.pos[1];
+    square.pos[1] = ime_zone;
+    square.lifted_pos[0] = square.pos[0];
+    square.lifted_pos[1] = square.pos[1];
+    square.lifted = true;
   }
+  if (ime_zone == 0.0f && square.lifted) {
+    if (square.pos[0] == square.lifted_pos[0] && square.pos[1] == square.lifted_pos[1]) {
+      square.pos[0] = square.saved_pos[0];
+      square.pos[1] = square.saved_pos[1];
+    }
+    square.lifted = false;
+  }
+  square.pos[0] = std::clamp(square.pos[0], 0.0f, std::max(0.0f, size[0] - frame.x));
+  square.pos[1] = std::clamp(square.pos[1],
+                             std::min(ime_zone, std::max(0.0f, size[1] - frame.y)),
+                             std::max(0.0f, size[1] - frame.y));
 }
 
 struct SquareLayout {
