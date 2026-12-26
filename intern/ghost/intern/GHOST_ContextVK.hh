@@ -198,6 +198,16 @@ class GHOST_ContextVK : public GHOST_Context {
   GHOST_TSuccess recreateSurface();
 #endif
 
+#if defined(__ANDROID__) && !defined(WITH_GHOST_SDL)
+  /**
+   * Point the context at a replacement native window (Android recreates the
+   * surface on doze/wake or rotation) and rebuild the Vulkan surface and
+   * swapchain for it. A null window tears presentation down until the next
+   * non-null window arrives.
+   */
+  GHOST_TSuccess setAndroidNativeWindow(ANativeWindow *native_window);
+#endif
+
 #ifdef WITH_GHOST_WAYLAND
   /**
    * \brief Check if the active driver supports wayland color management.
