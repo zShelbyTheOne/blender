@@ -344,13 +344,14 @@ elseif(ANDROID)
   list(APPEND SRC
     creator_android.cc
   )
-  list(APPEND LIB
-    bf::dependencies::optional::sdl
-  )
 
-  # Creates `libblender.so`, loaded by SDLActivity from the APK, which then calls
-  # the Android specific SDL main entry point in creator_android.cc.
+  # Creates `libblender.so`, loaded by the NativeActivity BlenderActivity
+  # from the APK; android_main (GHOST_AndroidMain.cc) drives the loop.
   add_library(blender SHARED ${SRC})
+  # ANativeActivity_onCreate comes from the NDK glue in the GHOST static
+  # library and is only looked up by name (dlsym) at runtime, so without
+  # -u the linker drops it and the app cannot start.
+  target_link_options(blender PRIVATE -Wl,-u,ANativeActivity_onCreate)
 else()
   add_executable(blender ${EXETYPE} ${SRC})
   if(WITH_CPU_CHECK)
