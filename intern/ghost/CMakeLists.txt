@@ -194,7 +194,12 @@ elseif(WITH_GHOST_ANDROID AND ANDROID)
   )
   add_definitions(-DWITH_GHOST_ANDROID)
 
-  # NativeActivity glue ships with the NDK as source.
+  # NativeActivity glue ships with the NDK as source. The toolchain file
+  # does not guarantee ANDROID_NDK as a CMake variable, so fall back to the
+  # environment env.sh exports.
+  if(NOT ANDROID_NDK)
+    set(ANDROID_NDK "$ENV{ANDROID_NDK_ROOT}")
+  endif()
   list(APPEND SRC
     ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c
   )
