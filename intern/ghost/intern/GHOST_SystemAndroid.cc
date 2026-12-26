@@ -17,6 +17,7 @@
 #include "GHOST_EventCursor.hh"
 #include "GHOST_EventKey.hh"
 #include "GHOST_EventString.hh"
+#include "GHOST_EventTouch.hh"
 #include "GHOST_EventTrackpad.hh"
 #include "GHOST_EventWheel.hh"
 #include "GHOST_ModifierKeys.hh"
@@ -43,11 +44,15 @@ static constexpr uint64_t TOUCH_LONG_PRESS_MS = 500;
 /* Hold this long before dragging to get a left-button drag (gizmo/UI);
  * moving sooner orbits. Must stay below TOUCH_LONG_PRESS_MS. */
 static constexpr uint64_t TOUCH_HOLD_DRAG_MS = 300;
-/* Movement past this (in pixels) makes the press a left-button drag. Sized for a
- * fingertip on a dense tablet panel, so resting jitter does not cancel a hold. */
-static constexpr int32_t TOUCH_SLOP_PX = 48;
+/* Movement past this (in pixels) makes the press a drag (orbit, or left-button
+ * after a hold). Kept small: the button is reported where the finger landed and
+ * the cursor then jumps to where it has travelled, so every pixel of slop is a
+ * pixel the view or gizmo snaps in one frame when the drag starts. At 48px
+ * orbiting and dragging the navigation gizmo visibly jumped; 16px is still
+ * above resting jitter and matches TOUCH_LONG_PRESS_MOVE_PX below. */
+static constexpr int32_t TOUCH_SLOP_PX = 16;
 /* Movement past this (in pixels) means the finger is going somewhere, so the press must not be
- * turned into a right click while it travels. Well below the slop above, and above the jitter of a
+ * turned into a right click while it travels. Above the jitter of a
  * finger that is genuinely resting. */
 static constexpr int32_t TOUCH_LONG_PRESS_MOVE_PX = 16;
 /* How far a two-finger gesture must travel, or how much the fingers must
@@ -380,6 +385,19 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     return 1;
   }
 
+  /* A second finger ends a captured contact (modifier wheel) as a cancel, so
+   * the wheel never keeps a contact whose release it will not see, and the
+   * multi-finger gesture below starts clean. */
+  if (touch_captured_ && count >= 2) {
+    touch_captured_ = false;
+    pushEvent(std::make_unique<GHOST_EventTouch>(
+        getMilliSeconds(),
+        window_,
+        GHOST_TEventTouchData{
+            0, uint64_t(touch_captured_id_), cursor_x_, cursor_y_, GHOST_TTouchPhase::Cancel}));
+    touch_captured_id_ = -1;
+  }
+
   /* Three-finger drag: "Move the view" (Shift + middle mouse). Two fingers already orbit, so the
    * third finger is what buys the viewport a dedicated pan. Finish immediately when one of the
    * three fingers is lifted so a following two-finger gesture starts with clean state. */
@@ -500,6 +518,43 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
   int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, 0)));
   meta_state_ = AMotionEvent_getMetaState(event) | latched_meta_;
 
+  /* Touch capture (modifier wheel): a finger that lands on a captured control
+   * belongs to it for the whole contact and is reported as touch events only,
+   * never as emulated mouse input. This is the contract the SDL backend
+   * implements and the wheel is written against; without it the wheel saw
+   * only the delayed, slop-gated emulated button -- its Favorites button
+   * highlighted under the parked cursor instead of opening the menu, latched
+   * buttons looked stuck selected, and dragging its handle jumped by the
+   * slop and orbited the viewport at the same time. A stylus is never
+   * captured: the wheel ignores pen input by design. */
+  if (!hover_exit && tablet.Active == GHOST_kTabletModeNone) {
+    if (action == AMOTION_EVENT_ACTION_DOWN && window_->shouldCaptureTouch(x, y)) {
+      touch_captured_ = true;
+      touch_captured_id_ = AMotionEvent_getPointerId(event, 0);
+      touchCancelPending();
+    }
+    if (touch_captured_) {
+      cursor_x_ = x;
+      cursor_y_ = y;
+      const GHOST_TTouchPhase phase = action == AMOTION_EVENT_ACTION_DOWN ?
+                                          GHOST_TTouchPhase::Down :
+                                      action == AMOTION_EVENT_ACTION_UP ?
+                                          GHOST_TTouchPhase::Up :
+                                      action == AMOTION_EVENT_ACTION_CANCEL ?
+                                          GHOST_TTouchPhase::Cancel :
+                                          GHOST_TTouchPhase::Motion;
+      pushEvent(std::make_unique<GHOST_EventTouch>(
+          getMilliSeconds(),
+          window_,
+          GHOST_TEventTouchData{0, uint64_t(touch_captured_id_), x, y, phase}));
+      if (phase == GHOST_TTouchPhase::Up || phase == GHOST_TTouchPhase::Cancel) {
+        touch_captured_ = false;
+        touch_captured_id_ = -1;
+      }
+      return 1;
+    }
+  }
+
   /* A pointer that leaves proximity simply stops sending events, so reporting its last
    * position keeps the button under it highlighted and its tooltip on screen forever.
    * Park it outside the window instead, which is what actually happened. Not while a
@@ -513,9 +568,20 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
 
   touch_tablet_ = tablet;
 
-  /* Cursor tracks the tip whether touching or hovering (S Pen proximity). */
-  pushEvent(std::make_unique<GHOST_EventCursor>(
-      getMilliSeconds(), GHOST_kEventCursorMove, window_, x, y, tablet));
+  /* Cursor tracks the tip whether touching or hovering (S Pen proximity).
+   * Finger motion is marked as touch so the window manager and the modifier
+   * wheel do not treat the parked finger position as mouse hover after the
+   * finger lifts (buttons stayed highlighted/selected). */
+  pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                GHOST_kEventCursorMove,
+                                                window_,
+                                                x,
+                                                y,
+                                                tablet,
+                                                false,
+                                                0,
+                                                0,
+                                                tablet.Active == GHOST_kTabletModeNone));
 
   /* S Pen side button: independent right-click, in hover or contact. */
   const bool side = (AMotionEvent_getButtonState(event) &
@@ -573,13 +639,17 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
                                                       window_,
                                                       touch_down_x_,
                                                       touch_down_y_,
-                                                      tablet));
+                                                      tablet,
+                                                      false,
+                                                      0,
+                                                      0,
+                                                      true));
         touchSendButton(getMilliSeconds() - touch_down_time_ >= TOUCH_HOLD_DRAG_MS ?
                             GHOST_kButtonMaskLeft :
                             GHOST_kButtonMaskMiddle,
                         GHOST_kEventButtonDown);
         pushEvent(std::make_unique<GHOST_EventCursor>(
-            getMilliSeconds(), GHOST_kEventCursorMove, window_, x, y, tablet));
+            getMilliSeconds(), GHOST_kEventCursorMove, window_, x, y, tablet, false, 0, 0, true));
       }
       return 1;
 
@@ -592,6 +662,13 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
       }
       if (touch_button_down_) {
         touchSendButton(touch_button_, GHOST_kEventButtonUp);
+      }
+      /* A lifted finger leaves no hover behind: clear it so the button under
+       * the tap does not stay highlighted as if still selected. After the
+       * release, so a popup the tap opened keeps its anchor position. */
+      if (!is_stylus) {
+        pushEvent(std::make_unique<GHOST_Event>(
+            getMilliSeconds(), GHOST_kEventCursorHoverClear, window_));
       }
       return 1;
 
@@ -606,8 +683,12 @@ void GHOST_SystemAndroid::touchSendButton(GHOST_TButton mask, GHOST_TEventType t
   buttons_.set(mask, down);
   touch_button_ = mask;
   touch_button_down_ = down;
-  pushEvent(std::make_unique<GHOST_EventButton>(
-      getMilliSeconds(), type, window_, mask, touch_tablet_));
+  pushEvent(std::make_unique<GHOST_EventButton>(getMilliSeconds(),
+                                                type,
+                                                window_,
+                                                mask,
+                                                touch_tablet_,
+                                                touch_tablet_.Active == GHOST_kTabletModeNone));
 }
 
 void GHOST_SystemAndroid::touchSendShift(bool down)
