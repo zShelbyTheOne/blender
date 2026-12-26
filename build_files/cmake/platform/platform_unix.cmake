@@ -725,7 +725,14 @@ add_bundled_libraries(hiprt/lib)
 if(HAIKU)
   list(APPEND PLATFORM_LINKLIBS -lnetwork)
 elseif(ANDROID)
-  # Pass.
+  # creator_android/GHOST/GPU/draw call __android_log_* unconditionally, so
+  # liblog is always needed. Full builds got it transitively via FFmpeg
+  # (-landroid above); lite has no FFmpeg and failed the final link with
+  # undefined __android_log_print/vprint/write (Shelby fork runs #6/#7).
+  # This file is the one the root CMakeLists includes for Android --
+  # platform_android.cmake is never included for the target, so the -llog
+  # must live here, not there.
+  list(APPEND PLATFORM_LINKLIBS -llog)
 else()
   list(APPEND PLATFORM_LINKLIBS -lutil -lc -lm)
 endif()
