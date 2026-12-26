@@ -9,6 +9,10 @@
 #include <algorithm>
 #include <cmath>
 
+#ifdef __ANDROID__
+#  include <android/log.h>
+#endif
+
 #include "BLI_listbase.hh"
 #include "BLI_math_color_c.hh"
 #include "BLI_math_constants.hh"
@@ -184,6 +188,13 @@ static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
 void wm_modifier_wheel_init(wmWindow *win)
 {
   Wheel &wheel = win->runtime->modifier_wheel;
+#ifdef __ANDROID__
+  /* Outside the initialized guard on purpose: if the window runtime is ever
+   * recreated with initialized already set, the guard below would skip the
+   * only place that turns the mouse square on and it would stay invisible
+   * for the whole session (run #19 report: gone since app opening). */
+  win->runtime->mouse_square.enabled = true;
+#endif
   if (!wheel.initialized) {
 #ifdef __ANDROID__
     wheel.enabled = true;
@@ -596,9 +607,23 @@ static void square_clamp(wmWindow *win)
   Square &square = win->runtime->mouse_square;
   const int2 size = WM_window_native_pixel_size(win);
   const float2 frame = square_frame_size();
-  if (square.pos[0] < 0.0f) {
-    square.pos[0] = size[0] - frame.x - square_unit();
+  /* Born bottom-right with a margin, and reborn there whenever the frame is
+   * not really on screen: non-finite, or less than half of it inside the
+   * window. The first placement uses the size reported at first draw, which
+   * may not be the final size while the phone is still rotating/resizing;
+   * plain clamping cannot recover a position that was never visible. Runs
+   * on every draw (via square_layout), so it self-heals. Dragging to an
+   * edge keeps the frame fully inside and never triggers this. */
+  const bool placed = !(square.pos[0] == -1.0f && square.pos[1] == -1.0f) &&
+                      std::isfinite(square.pos[0]) && std::isfinite(square.pos[1]) &&
+                      square.pos[0] + frame.x * 0.5f > 0.0f &&
+                      square.pos[0] + frame.x * 0.5f < float(size[0]) &&
+                      square.pos[1] + frame.y * 0.5f > 0.0f &&
+                      square.pos[1] + frame.y * 0.5f < float(size[1]);
+  if (!placed) {
+    square.pos[0] = std::max(0.0f, size[0] - frame.x - square_unit());
     square.pos[1] = square_unit();
+    square.lifted = false;
   }
   /* The square is born bottom-right, exactly where the phone IME opens over
    * it: lift it above the keyboard while the text bar is open, and put it back
@@ -913,6 +938,23 @@ static int square_letter_icon(const int index)
 static void square_draw(wmWindow *win)
 {
   Square &square = win->runtime->mouse_square;
+#ifdef __ANDROID__
+  /* One line of evidence in logcat at first draw, so a future "square gone"
+   * report can be read instead of guessed: enabled, position, window size. */
+  static bool logged_first_draw = false;
+  if (!logged_first_draw) {
+    logged_first_draw = true;
+    const int2 size = WM_window_native_pixel_size(win);
+    __android_log_print(ANDROID_LOG_INFO,
+                        "blender",
+                        "[MouseSquare] first draw enabled=%d pos=%.0f,%.0f window=%dx%d",
+                        int(square.enabled),
+                        square.pos[0],
+                        square.pos[1],
+                        size[0],
+                        size[1]);
+  }
+#endif
   if (!square.enabled) {
     return;
   }
