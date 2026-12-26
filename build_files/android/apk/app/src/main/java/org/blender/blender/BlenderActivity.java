@@ -109,18 +109,14 @@ public class BlenderActivity extends NativeActivity {
     inputView = new InputView(this);
     addContentView(inputView, new ViewGroup.LayoutParams(1, 1));
 
-    /* Base touch first (Shelby, 26/12/2026): no virtual mouse yet. The
-     * modifier wheel is a small translucent pill (Ctrl/Alt/Shift latch
-     * buttons plus a drag handle); dragging the handle repositions it and
-     * the position is saved. The click ball stays dormant in code below. */
-    ModifierWheelView wheelView = new ModifierWheelView(this);
-    float density = getResources().getDisplayMetrics().density;
-    FrameLayout.LayoutParams wheelParams = new FrameLayout.LayoutParams(
-        (int)(196 * density), (int)(44 * density), Gravity.TOP | Gravity.LEFT);
-    SharedPreferences prefs = getSharedPreferences("shelby_input", MODE_PRIVATE);
-    wheelParams.leftMargin = prefs.getInt("wheel_x", (int)(16 * density));
-    wheelParams.topMargin = prefs.getInt("wheel_y", (int)(96 * density));
-    addContentView(wheelView, wheelParams);
+    /* Base touch first (Shelby, 26/12/2026): no virtual mouse yet, and no
+     * Java modifier pill either -- Blender already draws its own modifier
+     * wheel (Ctrl/Alt/Shift latch, Quick Favorites, drag handle) inside the
+     * viewport. The pill added here in run #15 never showed over the native
+     * surface and only duplicated that wheel, so it is not created; the
+     * ModifierWheelView class and nativeOnModifier stay dormant below, like
+     * the click ball. The native wheel receives its touches through the
+     * GHOST touch-capture path in GHOST_SystemAndroid. */
   }
 
   /* Scoped storage confines the app to its sandbox, but Blender opens and saves
