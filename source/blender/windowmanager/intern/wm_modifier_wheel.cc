@@ -534,7 +534,8 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
 /** \name Mouse square (Shelby, 26/12/2026)
  *
  * Floating frame with two click squares (native MOUSE_LMB/RMB icons, no text)
- * over a rectangle that opens a sliding 5x3 alphabetical letter grid. Letters
+ * over a rectangle that opens a letter panel: rows of five in alphabetical
+ * order (ABCDE / FGHIJ / ...), three rows visible, sliding vertically. Letters
  * fire with the modifier wheel's latched Ctrl/Alt/Shift and the grid closes.
  * Repositions like the wheel (drag the frame, or drag the rectangle; tap the
  * rectangle to open/close) and keeps its place for the session. No scroll
@@ -546,7 +547,7 @@ using SquarePart = Square::Part;
 
 static constexpr int square_letter_count = 29; /* A-Z, Tab, Esc, Del. */
 static constexpr int square_cols_visible = 5;
-static constexpr int square_rows = 3;
+static constexpr int square_rows_visible = 3;
 
 static float square_unit()
 {
@@ -600,7 +601,7 @@ static SquareLayout square_layout(wmWindow *win)
   layout.cell = 1.5f * u;
   const float panel_w = square_cols_visible * layout.cell +
                         (square_cols_visible - 1) * 0.18f * u + 2.0f * pad;
-  const float panel_h = square_rows * layout.cell + (square_rows - 1) * 0.18f * u + 2.0f * pad;
+  const float panel_h = square_rows_visible * layout.cell + (square_rows_visible - 1) * 0.18f * u + 2.0f * pad;
   const int2 win_size = WM_window_native_pixel_size(win);
   float panel_x = layout.frame.xmax - panel_w;
   panel_x = std::clamp(panel_x, 0.0f, std::max(0.0f, win_size[0] - panel_w));
@@ -619,14 +620,15 @@ static bool square_rect_contains(const rctf &rect, const int xy[2])
 
 static float square_scroll_max(const SquareLayout &layout)
 {
-  const int cols = (square_letter_count + square_rows - 1) / square_rows;
+  const int rows = (square_letter_count + square_cols_visible - 1) / square_cols_visible;
   const float step = layout.cell + 0.18f * square_unit();
-  const float total = cols * step - 0.18f * square_unit();
-  const float visible = square_cols_visible * step - 0.18f * square_unit();
+  const float total = rows * step - 0.18f * square_unit();
+  const float visible = square_rows_visible * step - 0.18f * square_unit();
   return std::max(0.0f, total - visible);
 }
 
-/** Letter index at a point in the open panel, or -1. Column-major, alphabetical. */
+/** Letter index at a point in the open panel, or -1. Row-major alphabetical:
+ * ABCDE / FGHIJ / ..., sliding vertically. */
 static int square_letter_at(wmWindow *win, const SquareLayout &layout, const int xy[2])
 {
   const Square &square = win->runtime->mouse_square;
@@ -634,17 +636,17 @@ static int square_letter_at(wmWindow *win, const SquareLayout &layout, const int
     return -1;
   }
   const float step = layout.cell + 0.18f * square_unit();
-  const float local_x = xy[0] - (layout.panel.xmin + layout.pad) + square.scroll;
-  const float local_y = layout.panel.ymax - layout.pad - xy[1];
+  const float local_x = xy[0] - (layout.panel.xmin + layout.pad);
+  const float local_y = layout.panel.ymax - layout.pad - xy[1] + square.scroll;
   const int col = int(local_x / step);
   const int row = int(local_y / step);
-  if (col < 0 || row < 0 || row >= square_rows) {
+  if (col < 0 || col >= square_cols_visible || row < 0) {
     return -1;
   }
   if (local_x - col * step > layout.cell || local_y - row * step > layout.cell) {
     return -1;
   }
-  const int index = col * square_rows + row;
+  const int index = row * square_cols_visible + col;
   return index < square_letter_count ? index : -1;
 }
 
@@ -768,7 +770,8 @@ static bool square_contact(wmWindow *win,
     }
     else if (contact.part == SquarePart::Letter) {
       const SquareLayout layout = square_layout(win);
-      square.scroll = std::clamp(contact.scroll0 - dx, 0.0f, square_scroll_max(layout));
+      /* Dragging up (dy > 0) pulls the rows up, revealing the ones below. */
+      square.scroll = std::clamp(contact.scroll0 + dy, 0.0f, square_scroll_max(layout));
     }
   }
   if (ELEM(phase, GHOST_TTouchPhase::Up, GHOST_TTouchPhase::Cancel)) {
@@ -888,9 +891,10 @@ static void square_draw(wmWindow *win)
     const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
     rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
     square_draw_box(button.rect, fill, outline, 0.35f * u);
+    /* The mouse glyphs sit high in their icon cell; nudge down to center. */
     wheel_draw_icon(button.icon,
                     BLI_rctf_cent_x(&button.rect),
-                    BLI_rctf_cent_y(&button.rect),
+                    BLI_rctf_cent_y(&button.rect) - 0.28f * u,
                     1.7f * u,
                     held ? colors.text_sel : colors.text,
                     held);
@@ -910,13 +914,13 @@ static void square_draw(wmWindow *win)
                 int(BLI_rctf_size_x(&layout.panel)),
                 int(BLI_rctf_size_y(&layout.panel)));
     for (int index = 0; index < square_letter_count; index++) {
-      const int col = index / square_rows;
-      const int row = index % square_rows;
-      const float cell_x = layout.panel.xmin + layout.pad + col * step - square.scroll;
+      const int col = index % square_cols_visible;
+      const int row = index / square_cols_visible;
+      const float cell_x = layout.panel.xmin + layout.pad + col * step;
       const float cell_y = layout.panel.ymax - layout.pad - (row + 1) * layout.cell -
-                           row * 0.18f * u;
+                           row * 0.18f * u + square.scroll;
       const rctf cell = {cell_x, cell_x + layout.cell, cell_y, cell_y + layout.cell};
-      if (cell.xmax < layout.panel.xmin || cell.xmin > layout.panel.xmax) {
+      if (cell.ymax < layout.panel.ymin || cell.ymin > layout.panel.ymax) {
         continue;
       }
       bool pressed = false;
