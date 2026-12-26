@@ -297,6 +297,11 @@ struct WindowRuntime {
     bool letters_open = false;
     /** Frame bottom-left in window pixels, -1 until first placed. */
     float pos[2] = {-1.0f, -1.0f};
+    /** Position before the square was lifted above the phone IME, and where the lift put it.
+     * Restored on IME close only if the user did not drag it while lifted. */
+    float saved_pos[2] = {-1.0f, -1.0f};
+    float lifted_pos[2] = {-1.0f, -1.0f};
+    bool lifted = false;
     float scroll = 0.0f;
     uint32_t held_buttons = 0;
     Vector<Contact> contacts;
