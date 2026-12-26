@@ -35,6 +35,7 @@
 #include <cstring>
 
 #include "GHOST_ISystem.hh"
+#include "GHOST_IWindow.hh"
 
 #include "DNA_screen_types.h"
 #include "DNA_userdef_types.h"
@@ -437,6 +438,21 @@ struct VirtualKeyboard {
   int pressed = -1;
   bool moving = false;
 
+  /** Text bar mode (Shelby, 26/12/2026): the KEYBOARD status-bar button no
+   * longer opens the full drawn keyboard. It opens a small movable bar and
+   * raises the phone's own IME; typing lands letter by letter wherever the
+   * focus is in Blender, through the existing Java InputConnection. The bar
+   * mirrors what was typed (or the live text field, when one is editing). */
+  bool bar_mode = true;
+  /** Bar bottom-left in window pixels, -1 until first placed; kept for the session. */
+  float bar_pos[2] = {-1.0f, -1.0f};
+  char bar_text[512] = "";
+  bool bar_dragging = false;
+  bool bar_moved = false;
+  bool bar_close_pressed = false;
+  int bar_drag_offset[2] = {0, 0};
+  int bar_down_xy[2] = {0, 0};
+
   /** Last pointer position, in window coordinates. */
   int cursor[2] = {0, 0};
   /** Last position that was outside the keyboard, which injected events are attributed to. */
@@ -732,8 +748,48 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
   }
 }
 
+static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
+{
+  const float scale = vk_scale();
+  const int win_w = win->sizex, win_h = win->sizey;
+  const int bar_w = int(min_ff(float(win_w) * 0.52f, 400.0f * scale));
+  const int bar_h = int(42.0f * scale);
+  if (vk.bar_pos[0] < 0.0f) {
+    vk.bar_pos[0] = 10.0f * scale;
+    vk.bar_pos[1] = 64.0f * scale;
+  }
+  vk.bar_pos[0] = clamp_f(vk.bar_pos[0], 0.0f, max_ff(0.0f, float(win_w - bar_w)));
+  vk.bar_pos[1] = clamp_f(vk.bar_pos[1], 0.0f, max_ff(0.0f, float(win_h - bar_h)));
+  vk.rect.xmin = int(vk.bar_pos[0]);
+  vk.rect.xmax = vk.rect.xmin + bar_w;
+  vk.rect.ymin = int(vk.bar_pos[1]);
+  vk.rect.ymax = vk.rect.ymin + bar_h;
+}
+
+static rcti vk_bar_close_rect(const VirtualKeyboard &vk)
+{
+  const int h = BLI_rcti_size_y(&vk.rect);
+  return {vk.rect.xmax - h, vk.rect.xmax, vk.rect.ymin, vk.rect.ymax};
+}
+
+static void vk_ime_show(wmWindow *win)
+{
+  GHOST_ISystem::getSystem()->popupOnScreenKeyboard(
+      static_cast<GHOST_IWindow *>(win->runtime->ghostwin));
+}
+
+static void vk_ime_hide(wmWindow *win)
+{
+  GHOST_ISystem::getSystem()->hideOnScreenKeyboard(
+      static_cast<GHOST_IWindow *>(win->runtime->ghostwin));
+}
+
 static void vk_ensure_layout(VirtualKeyboard &vk, wmWindow *win)
 {
+  if (vk.bar_mode) {
+    vk_bar_layout(vk, win);
+    return;
+  }
   /* Rebuilt rather than cached against the window size. Rotation changes the size, the areas and
    * therefore the band all at once, and a layout that survives any of that keeps the proportion of
    * the orientation it was built in. The arithmetic is a few dozen multiplications. */
@@ -1015,6 +1071,56 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
     return;
   }
   vk_ensure_layout(vk, const_cast<wmWindow *>(win));
+  if (vk.bar_mode) {
+    GPUVertFormat *format = immVertexFormat();
+    const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+    GPU_blend(GPU_BLEND_ALPHA);
+    immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+    rctf panel;
+    BLI_rctf_rcti_copy(&panel, &vk.rect);
+    vk_draw_round_rect(pos, panel, BLI_rctf_size_y(&panel) * 0.28f, VK_COL_PANEL);
+    /* Close button at the right end. */
+    const rcti close_r = vk_bar_close_rect(vk);
+    rctf close_f;
+    BLI_rctf_rcti_copy(&close_f, &close_r);
+    const float inset = BLI_rctf_size_y(&close_f) * 0.32f;
+    close_f.xmin += inset;
+    close_f.xmax -= inset;
+    close_f.ymin += inset;
+    close_f.ymax -= inset;
+    immUniformColor4fv(VK_COL_TEXT_DIM);
+    immBegin(GPU_PRIM_LINES, 4);
+    immVertex2f(pos, close_f.xmin, close_f.ymin);
+    immVertex2f(pos, close_f.xmax, close_f.ymax);
+    immVertex2f(pos, close_f.xmin, close_f.ymax);
+    immVertex2f(pos, close_f.xmax, close_f.ymin);
+    immEnd();
+    immUnbindProgram();
+    /* The text: the live field when one is editing, else the typed mirror. */
+    char status[560];
+    if (vk.text_edit != nullptr && *vk.text_edit != nullptr) {
+      BLI_snprintf(status, sizeof(status), "%s|", *vk.text_edit);
+    }
+    else {
+      BLI_snprintf(status, sizeof(status), "%s|", vk.bar_text);
+    }
+    const int font_id = BLF_default();
+    const float bar_h = float(BLI_rcti_size_y(&vk.rect));
+    const float size = min_ff(bar_h * 0.42f, 14.0f * vk_scale());
+    BLF_size(font_id, size);
+    BLF_color4fv(font_id, VK_COL_TEXT_ON);
+    const float text_x = float(vk.rect.xmin) + bar_h * 0.35f;
+    const float avail = float(close_r.xmin) - bar_h * 0.2f - text_x;
+    const char *text = status;
+    while (*text != '\0' && BLF_width(font_id, text, strlen(text)) > avail) {
+      text += BLI_str_utf8_size_safe(text);
+    }
+    BLF_position(font_id, text_x, float(vk.rect.ymin) + (bar_h - size) * 0.5f + size * 0.12f, 0.0f);
+    BLF_draw(font_id, text, strlen(text));
+    BLF_batch_draw_flush();
+    GPU_blend(GPU_BLEND_NONE);
+    return;
+  }
   if (vk.keys.is_empty()) {
     return;
   }
@@ -1310,6 +1416,11 @@ static void vk_close(wmWindowManager *wm, wmWindow *win)
     WM_draw_cb_exit(vk.win, vk.draw_handle);
     vk.draw_handle = nullptr;
   }
+  if (vk.bar_mode) {
+    vk_ime_hide(win);
+    vk.bar_dragging = false;
+    vk.bar_close_pressed = false;
+  }
   vk.open = false;
   vk.win = nullptr;
   /* Caps holds for as long as the keyboard is up, and no longer: coming back to a keyboard that
@@ -1346,6 +1457,14 @@ static void vk_open(wmWindowManager *wm, wmWindow *win)
   vk.pressed = -1;
   vk.moving = false;
   copy_v2_v2_int(vk.pinned, win->runtime->eventstate->xy);
+  if (vk.bar_mode) {
+    vk.bar_text[0] = '\0';
+    vk_bar_layout(vk, win);
+    vk.draw_handle = WM_draw_cb_activate(win, vk_draw_cb, nullptr);
+    vk_ime_show(win);
+    vk_tag_redraw(win);
+    return;
+  }
   vk_build_layout(vk, win);
   vk.draw_handle = WM_draw_cb_activate(win, vk_draw_cb, nullptr);
   vk_tag_redraw(win);
@@ -1507,6 +1626,102 @@ bool wm_virtual_keyboard_ghost_event(wmWindowManager *wm,
   }
   vk_ensure_layout(vk, win);
 
+  if (vk.bar_mode) {
+    /* Mirror typed text in the bar; the key itself always passes through to
+     * Blender, where a focused field/search/rename consumes it letter by
+     * letter. Backspace and Enter arrive as real keys from the IME. */
+    if (type == GHOST_kEventKeyDown) {
+      const GHOST_TEventKeyData *kd = static_cast<const GHOST_TEventKeyData *>(customdata);
+      if (kd->key == GHOST_kKeyBackSpace) {
+        const size_t len = strlen(vk.bar_text);
+        if (len > 0) {
+          size_t cut = len - 1;
+          while (cut > 0 && (vk.bar_text[cut] & 0xC0) == 0x80) {
+            cut--;
+          }
+          vk.bar_text[cut] = '\0';
+        }
+      }
+      else if (kd->key == GHOST_kKeyEnter) {
+        vk.bar_text[0] = '\0';
+      }
+      else if (kd->utf8_buf[0] != '\0' && kd->utf8_buf[0] >= ' ') {
+        char ch[7];
+        memcpy(ch, kd->utf8_buf, 6);
+        ch[6] = '\0';
+        BLI_strncat(vk.bar_text, ch, sizeof(vk.bar_text));
+      }
+      vk_tag_redraw(win);
+      return false;
+    }
+    if (type == GHOST_kEventCursorMove) {
+      const GHOST_TEventCursorData *cd = static_cast<const GHOST_TEventCursorData *>(customdata);
+      int xy[2] = {cd->x, cd->y};
+      wm_cursor_position_from_ghost_screen_coords(win, &xy[0], &xy[1]);
+      copy_v2_v2_int(vk.cursor, xy);
+      if (vk.bar_dragging) {
+        const int dx = xy[0] - vk.bar_down_xy[0], dy = xy[1] - vk.bar_down_xy[1];
+        vk.bar_moved |= dx * dx + dy * dy > 25;
+        if (vk.bar_moved) {
+          vk.bar_pos[0] = float(xy[0] - vk.bar_drag_offset[0]);
+          vk.bar_pos[1] = float(xy[1] - vk.bar_drag_offset[1]);
+          vk_bar_layout(vk, win);
+          vk_tag_redraw(win);
+        }
+        return true;
+      }
+      if (BLI_rcti_isect_pt_v(&vk.rect, xy) && !vk_point_is_owned(win, xy)) {
+        return true;
+      }
+      if (vk_position_in_area(win, xy)) {
+        copy_v2_v2_int(vk.pinned, xy);
+      }
+      return false;
+    }
+    if (ELEM(type, GHOST_kEventButtonDown, GHOST_kEventButtonUp)) {
+      const GHOST_TEventButtonData *bd = static_cast<const GHOST_TEventButtonData *>(customdata);
+      const bool on_bar = BLI_rcti_isect_pt_v(&vk.rect, vk.cursor) &&
+                          !vk_point_is_owned(win, vk.cursor);
+      if (bd->button != GHOST_kButtonMaskLeft) {
+        return on_bar;
+      }
+      if (type == GHOST_kEventButtonDown) {
+        if (!on_bar) {
+          return false;
+        }
+        copy_v2_v2_int(vk.bar_down_xy, vk.cursor);
+        vk.bar_moved = false;
+        const rcti close_r = vk_bar_close_rect(vk);
+        vk.bar_close_pressed = BLI_rcti_isect_pt_v(&close_r, vk.cursor);
+        vk.bar_dragging = !vk.bar_close_pressed;
+        vk.bar_drag_offset[0] = vk.cursor[0] - vk.rect.xmin;
+        vk.bar_drag_offset[1] = vk.cursor[1] - vk.rect.ymin;
+        return true;
+      }
+      if (!vk.bar_dragging && !vk.bar_close_pressed) {
+        return on_bar;
+      }
+      const bool was_close = vk.bar_close_pressed;
+      const bool tap = !vk.bar_moved;
+      vk.bar_dragging = false;
+      vk.bar_close_pressed = false;
+      if (was_close && on_bar) {
+        vk_close(wm, win);
+        return true;
+      }
+      if (tap && on_bar) {
+        /* Tapping the bar brings the phone keyboard back if it was dismissed. */
+        vk_ime_show(win);
+      }
+      vk_tag_redraw(win);
+      return true;
+    }
+    if (type == GHOST_kEventTrackpad) {
+      return BLI_rcti_isect_pt_v(&vk.rect, vk.cursor) && !vk_point_is_owned(win, vk.cursor);
+    }
+    return false;
+  }
+
   switch (type) {
     case GHOST_kEventCursorMove: {
       const GHOST_TEventCursorData *cd = static_cast<const GHOST_TEventCursorData *>(customdata);
@@ -1609,8 +1824,8 @@ void WM_OT_virtual_keyboard_toggle(wmOperatorType *ot)
   ot->name = "Toggle Virtual Keyboard";
   ot->idname = "WM_OT_virtual_keyboard_toggle";
   ot->description =
-      "Show or hide the on-screen keyboard. While it is open it replaces the platform keyboard "
-      "and can send shortcuts and modifiers as well as text";
+      "Show or hide the text bar and the phone keyboard. Typing lands letter by letter "
+      "wherever the focus is; drag the bar to move it, tap its X to close";
 
   ot->exec = wm_virtual_keyboard_toggle_exec;
   ot->poll = WM_operator_winactive;
