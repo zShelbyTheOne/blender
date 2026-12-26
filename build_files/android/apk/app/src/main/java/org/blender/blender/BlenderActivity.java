@@ -35,6 +35,8 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.graphics.Insets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -83,6 +85,8 @@ public class BlenderActivity extends NativeActivity {
   private native void nativeOnBallArm(int button, boolean armed);
   /* Modifier wheel latch: 0=ctrl, 1=alt, 2=shift. */
   private native void nativeOnModifier(int modifier, boolean down);
+  /* IME height covering the window bottom, in px; native lifts floating controls above it. */
+  private native void nativeOnImeInset(int bottomPx);
 
   private String logPath = null;
 
@@ -108,6 +112,26 @@ public class BlenderActivity extends NativeActivity {
 
     inputView = new InputView(this);
     addContentView(inputView, new ViewGroup.LayoutParams(1, 1));
+
+    /* Report how much of the window bottom the phone keyboard covers, so the
+     * native floating controls (mouse square, text bar) can lift above it
+     * instead of disappearing behind it. No windowSoftInputMode resize: the
+     * native surface keeps its size and only the controls move. */
+    getWindow().getDecorView().setOnApplyWindowInsetsListener((view, insets) -> {
+      int bottom = 0;
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Insets ime = insets.getInsets(WindowInsets.Type.ime());
+        bottom = ime.bottom;
+      } else {
+        bottom = insets.getSystemWindowInsetBottom();
+      }
+      try {
+        nativeOnImeInset(bottom);
+      } catch (UnsatisfiedLinkError ignored) {
+        /* Native library not loaded yet; the next inset change reports again. */
+      }
+      return insets;
+    });
 
     /* Base touch first (Shelby, 26/12/2026): no virtual mouse yet, and no
      * Java modifier pill either -- Blender already draws its own modifier
