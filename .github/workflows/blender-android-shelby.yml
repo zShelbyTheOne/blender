@@ -157,13 +157,15 @@ jobs:
           SRC="$BUILD_BASE/android_apk_stage_${CFG}${FLAV}/blender-${CFG}${FLAV}.apk"
           DST="blender-${CFG}-shelby-${{ inputs.suffix }}.apk"
           ls -lh "$SRC"
-          # Lite must look lite (~150 MB, ~91 libs). A ~300 MB APK means the
-          # full profile leaked in again (run #5); fail instead of shipping it.
+          # Lite must look lite (~150 MB). A ~300 MB APK means the full
+          # profile leaked in again (run #5), and 208 MB meant the Python
+          # payload dragged USD in at packaging time (run #8); fail instead
+          # of shipping either.
           if [ "$CFG" = lite ]; then
             SIZE=$(stat -c%s "$SRC")
             echo "lite APK size: $SIZE bytes"
-            if [ "$SIZE" -gt 230686720 ]; then
-              echo "ERROR: lite APK over 220 MiB — full profile leaked in" >&2
+            if [ "$SIZE" -gt 183500800 ]; then
+              echo "ERROR: lite APK over 175 MiB — heavy profile/payload leaked in" >&2
               exit 1
             fi
           fi
