@@ -891,10 +891,15 @@ static void square_draw(wmWindow *win)
     const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
     rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
     square_draw_box(button.rect, fill, outline, 0.35f * u);
-    /* The mouse glyphs sit high in their icon cell; nudge down to center. */
+    /* Center by the glyphs' own geometry, not by eye: in the 1800 viewBox,
+     * mouse_lmb spans x 100..1200 (center 650) and mouse_rmb x 200..1300
+     * (center 750), both y 0..1700 (center 850), against the cell center
+     * (900, 900). Shifting the cell by the opposite of each offset puts the
+     * glyph dead center in the button, like the keyboard glyph. */
+    const float glyph_dx = (button.part == SquarePart::Left ? 250.0f : 150.0f) / 1800.0f;
     wheel_draw_icon(button.icon,
-                    BLI_rctf_cent_x(&button.rect),
-                    BLI_rctf_cent_y(&button.rect) - 0.28f * u,
+                    BLI_rctf_cent_x(&button.rect) + glyph_dx * 1.7f * u,
+                    BLI_rctf_cent_y(&button.rect) - (50.0f / 1800.0f) * 1.7f * u,
                     1.7f * u,
                     held ? colors.text_sel : colors.text,
                     held);
