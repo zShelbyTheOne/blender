@@ -340,8 +340,14 @@ option(WITH_GHOST_DEBUG "Enable debugging output for the GHOST library" OFF)
 mark_as_advanced(WITH_GHOST_DEBUG)
 
 if(ANDROID)
-  # Currently SDL is the only supported GHOST backend for Android, unconditionally enable.
-  set(WITH_GHOST_SDL ON)
+  # This fork ships the NativeActivity APK (build_files/android/apk), whose
+  # BlenderActivity declares JNI natives implemented in GHOST_AndroidMain.cc.
+  # Forcing the SDL GHOST backend here made intern/ghost pick SDL in its
+  # elseif chain, so the Android backend (and its JNI) never compiled and
+  # the APK died with UnsatisfiedLinkError: nativeSetLogPath (run #10).
+  # platform_android.cmake already says WITH_GHOST_SDL OFF, but the root
+  # CMakeLists includes platform_unix.cmake for Android, never that file.
+  set(WITH_GHOST_SDL OFF)
 else()
   option(WITH_GHOST_SDL "\
 Enable building Blender against SDL for windowing rather than the native APIs"
@@ -355,6 +361,10 @@ endif()
 if(ANDROID)
   option(WITH_GHOST_ANDROID "Enable building Blender against the Android native windowing APIs" ON)
   mark_as_advanced(WITH_GHOST_ANDROID)
+  # Global so creator/GPU and the GHOST backend agree (mirrors
+  # platform_android.cmake, which is never included for the target).
+  add_definitions(-DWITH_GHOST_ANDROID)
+  add_definitions(-DVK_USE_PLATFORM_ANDROID_KHR)
 endif()
 
 if(UNIX AND NOT (APPLE OR HAIKU OR ANDROID))
