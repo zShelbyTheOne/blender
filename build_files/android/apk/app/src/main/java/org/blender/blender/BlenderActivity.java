@@ -81,6 +81,8 @@ public class BlenderActivity extends NativeActivity {
   /* Floating click ball: button 0 = left, 1 = right, 2 = middle (arm only). */
   private native void nativeOnBallClick(int button);
   private native void nativeOnBallArm(int button, boolean armed);
+  /* Modifier wheel latch: 0=ctrl, 1=alt, 2=shift. */
+  private native void nativeOnModifier(int modifier, boolean down);
 
   private String logPath = null;
 
@@ -107,21 +109,18 @@ public class BlenderActivity extends NativeActivity {
     inputView = new InputView(this);
     addContentView(inputView, new ViewGroup.LayoutParams(1, 1));
 
-    /* Shelby input slice 1: floating click ball. The screen itself is a
-     * relative touchpad (GHOST); clicking/dragging belongs to this ball.
-     * Tap = right click, double tap = left click, hold + drag on screen =
-     * left-button drag (gizmo/sliders), double-tap-and-hold + drag on screen =
-     * middle-button drag (orbit), press-hold + drag the ball = reposition it
-     * (position saved and restored). Small and translucent so Blender's own
-     * floating quick buttons stay reachable. */
-    ballView = new BallView(this);
-    int ballSize = (int)(56 * getResources().getDisplayMetrics().density);
-    FrameLayout.LayoutParams ballParams =
-        new FrameLayout.LayoutParams(ballSize, ballSize, Gravity.TOP | Gravity.LEFT);
+    /* Base touch first (Shelby, 26/12/2026): no virtual mouse yet. The
+     * modifier wheel is a small translucent pill (Ctrl/Alt/Shift latch
+     * buttons plus a drag handle); dragging the handle repositions it and
+     * the position is saved. The click ball stays dormant in code below. */
+    ModifierWheelView wheelView = new ModifierWheelView(this);
+    float density = getResources().getDisplayMetrics().density;
+    FrameLayout.LayoutParams wheelParams = new FrameLayout.LayoutParams(
+        (int)(196 * density), (int)(44 * density), Gravity.TOP | Gravity.LEFT);
     SharedPreferences prefs = getSharedPreferences("shelby_input", MODE_PRIVATE);
-    ballParams.leftMargin = prefs.getInt("ball_x", ballSize);
-    ballParams.topMargin = prefs.getInt("ball_y", ballSize * 3);
-    addContentView(ballView, ballParams);
+    wheelParams.leftMargin = prefs.getInt("wheel_x", (int)(16 * density));
+    wheelParams.topMargin = prefs.getInt("wheel_y", (int)(96 * density));
+    addContentView(wheelView, wheelParams);
   }
 
   /* Scoped storage confines the app to its sandbox, but Blender opens and saves
@@ -661,7 +660,90 @@ public class BlenderActivity extends NativeActivity {
     });
   }
 
-  /** Floating click ball overlay; see onCreate for the gesture map. */
+
+  /** Modifier wheel: Ctrl/Alt/Shift latch buttons + drag handle. */
+  private class ModifierWheelView extends View {
+    private final boolean[] latched = new boolean[3];
+    private final String[] labels = {"Ctrl", "Alt", "Shift"};
+    private float downX, downY;
+    private int startLeft, startTop;
+    private boolean dragging;
+
+    ModifierWheelView(Context context) {
+      super(context);
+      setAlpha(0.85f);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+      super.onDraw(canvas);
+      float density = getResources().getDisplayMetrics().density;
+      float handle = 28 * density;
+      float seg = (getWidth() - handle) / 3.0f;
+      Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+      paint.setColor(Color.argb(200, 30, 30, 40));
+      canvas.drawRoundRect(0, 0, getWidth(), getHeight(), 22 * density, 22 * density, paint);
+      paint.setColor(Color.WHITE);
+      paint.setTextAlign(Paint.Align.CENTER);
+      paint.setTextSize(13 * density);
+      canvas.drawText("\u2630", handle / 2, getHeight() / 2 + 5 * density, paint);
+      for (int i = 0; i < 3; i++) {
+        float left = handle + i * seg;
+        if (latched[i]) {
+          paint.setColor(Color.argb(230, 124, 58, 237));
+          canvas.drawRoundRect(left + 3, 4, left + seg - 3, getHeight() - 4,
+                               18 * density, 18 * density, paint);
+          paint.setColor(Color.WHITE);
+        }
+        canvas.drawText(labels[i], left + seg / 2, getHeight() / 2 + 5 * density, paint);
+      }
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+      float density = getResources().getDisplayMetrics().density;
+      float handle = 28 * density;
+      switch (event.getActionMasked()) {
+        case MotionEvent.ACTION_DOWN:
+          downX = event.getRawX();
+          downY = event.getRawY();
+          FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)getLayoutParams();
+          startLeft = lp.leftMargin;
+          startTop = lp.topMargin;
+          dragging = event.getX() < handle;
+          return true;
+        case MotionEvent.ACTION_MOVE:
+          if (dragging) {
+            FrameLayout.LayoutParams lp2 = (FrameLayout.LayoutParams)getLayoutParams();
+            lp2.leftMargin = Math.max(0, startLeft + (int)(event.getRawX() - downX));
+            lp2.topMargin = Math.max(0, startTop + (int)(event.getRawY() - downY));
+            setLayoutParams(lp2);
+          }
+          return true;
+        case MotionEvent.ACTION_UP:
+          if (dragging) {
+            FrameLayout.LayoutParams lp3 = (FrameLayout.LayoutParams)getLayoutParams();
+            getSharedPreferences("shelby_input", MODE_PRIVATE).edit()
+                .putInt("wheel_x", lp3.leftMargin)
+                .putInt("wheel_y", lp3.topMargin)
+                .apply();
+          }
+          else if (event.getX() >= handle) {
+            float seg = (getWidth() - handle) / 3.0f;
+            int idx = Math.min(2, Math.max(0, (int)((event.getX() - handle) / seg)));
+            latched[idx] = !latched[idx];
+            nativeOnModifier(idx, latched[idx]);
+            invalidate();
+          }
+          dragging = false;
+          return true;
+        default:
+          return true;
+      }
+    }
+  }
+
+  /** Floating click ball overlay (dormant; base touch first). */
   private class BallView extends View {
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
