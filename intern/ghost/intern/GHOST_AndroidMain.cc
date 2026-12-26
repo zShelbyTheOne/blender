@@ -334,6 +334,23 @@ extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativ
   env->ReleaseStringUTFChars(path, utf);
 }
 
+/* Floating click ball from BlenderActivity: 0 = left, 1 = right. */
+extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativeOnBallClick(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint button)
+{
+  if (GHOST_SystemAndroid *system = android_system_if_ready()) {
+    system->handleBallClick(button);
+  }
+}
+
+extern "C" JNIEXPORT void JNICALL Java_org_blender_blender_BlenderActivity_nativeOnBallArm(
+    JNIEnv * /*env*/, jobject /*thiz*/, jint button, jboolean armed)
+{
+  if (GHOST_SystemAndroid *system = android_system_if_ready()) {
+    system->handleBallArm(button, armed);
+  }
+}
+
 extern "C" void android_main(struct android_app *app)
 {
   ghost_android_open_log(app);
