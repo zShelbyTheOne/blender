@@ -449,6 +449,14 @@ struct VirtualKeyboard {
   char bar_text[512] = "";
   bool bar_dragging = false;
   bool bar_moved = false;
+  /** Captured-touch contact that owns the bar drag, valid while bar_dragging/close pressed. */
+  uint64_t bar_contact_device = 0;
+  uint64_t bar_contact_id = 0;
+  bool bar_contact_active = false;
+  /** Bar position before lifting above the IME; restored when the bar closes. */
+  float bar_saved_pos[2] = {-1.0f, -1.0f};
+  float bar_lifted_pos[2] = {-1.0f, -1.0f};
+  bool bar_lifted = false;
   bool bar_close_pressed = false;
   int bar_drag_offset[2] = {0, 0};
   int bar_down_xy[2] = {0, 0};
@@ -748,6 +756,30 @@ static void vk_build_layout(VirtualKeyboard &vk, wmWindow *win)
   }
 }
 
+static bool vk_point_is_owned(const wmWindow *win, const int xy[2]);
+
+#ifdef __ANDROID__
+extern "C" int GHOST_android_ime_bottom_px();
+#endif
+
+/** Bottom strip of the window the phone IME covers, in window pixels. Exact height
+ * comes from BlenderActivity's WindowInsets listener through JNI. If it has not
+ * reported (older Android, inset not delivered), fall back to a conservative 45%
+ * of the window height while the bar is open: floating controls stay visible
+ * above the keyboard either way, which is the point. */
+static float vk_ime_zone_px(const wmWindow *win)
+{
+#ifdef __ANDROID__
+  const int reported = GHOST_android_ime_bottom_px();
+  if (reported > 0) {
+    return float(reported);
+  }
+#else
+  (void)win;
+#endif
+  return 0.45f * float(win->sizey);
+}
+
 static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
 {
   const float scale = vk_scale();
@@ -759,7 +791,21 @@ static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
     vk.bar_pos[1] = 64.0f * scale;
   }
   vk.bar_pos[0] = clamp_f(vk.bar_pos[0], 0.0f, max_ff(0.0f, float(win_w - bar_w)));
-  vk.bar_pos[1] = clamp_f(vk.bar_pos[1], 0.0f, max_ff(0.0f, float(win_h - bar_h)));
+  /* Lift above the phone IME: the bar is born at the bottom, exactly where the
+   * keyboard opens over it. Remember where it was so closing restores it,
+   * unless the user drags it while lifted. */
+  const float ime_zone = vk_ime_zone_px(win);
+  if (!vk.bar_lifted && vk.bar_pos[1] < ime_zone) {
+    vk.bar_saved_pos[0] = vk.bar_pos[0];
+    vk.bar_saved_pos[1] = vk.bar_pos[1];
+    vk.bar_pos[1] = ime_zone;
+    vk.bar_lifted_pos[0] = vk.bar_pos[0];
+    vk.bar_lifted_pos[1] = vk.bar_pos[1];
+    vk.bar_lifted = true;
+  }
+  vk.bar_pos[1] = clamp_f(vk.bar_pos[1],
+                          min_ff(ime_zone, max_ff(0.0f, float(win_h - bar_h))),
+                          max_ff(0.0f, float(win_h - bar_h)));
   vk.rect.xmin = int(vk.bar_pos[0]);
   vk.rect.xmax = vk.rect.xmin + bar_w;
   vk.rect.ymin = int(vk.bar_pos[1]);
@@ -1420,6 +1466,14 @@ static void vk_close(wmWindowManager *wm, wmWindow *win)
     vk_ime_hide(win);
     vk.bar_dragging = false;
     vk.bar_close_pressed = false;
+    vk.bar_contact_active = false;
+    if (vk.bar_lifted) {
+      if (vk.bar_pos[0] == vk.bar_lifted_pos[0] && vk.bar_pos[1] == vk.bar_lifted_pos[1]) {
+        vk.bar_pos[0] = vk.bar_saved_pos[0];
+        vk.bar_pos[1] = vk.bar_saved_pos[1];
+      }
+      vk.bar_lifted = false;
+    }
   }
   vk.open = false;
   vk.win = nullptr;
@@ -1508,6 +1562,91 @@ void WM_virtual_keyboard_toggle(wmWindowManager *wm, wmWindow *win)
   else {
     vk_open(wm, win);
   }
+}
+
+bool wm_virtual_keyboard_bar_open(const wmWindow *win)
+{
+  return g_vk.open && g_vk.bar_mode && g_vk.win == win;
+}
+
+bool wm_virtual_keyboard_bar_capture(const wmWindow *win, const int xy[2])
+{
+  if (!wm_virtual_keyboard_bar_open(win)) {
+    return false;
+  }
+  VirtualKeyboard &vk = g_vk;
+  vk_bar_layout(vk, const_cast<wmWindow *>(win));
+  return BLI_rcti_isect_pt_v(&vk.rect, xy) && !vk_point_is_owned(win, xy);
+}
+
+/**
+ * Captured-touch path for the bar, same contract as the modifier wheel and the
+ * mouse square: GHOST captures the contact because wheel_capture_touch said the
+ * point is ours, and Down/Motion/Up arrive here as touch, not as emulated mouse
+ * buttons (which only reported on release and turned drags into orbiting).
+ */
+bool wm_virtual_keyboard_bar_touch(wmWindowManager *wm,
+                                   wmWindow *win,
+                                   const uint64_t device,
+                                   const uint64_t id,
+                                   const int phase,
+                                   const int xy[2])
+{
+  VirtualKeyboard &vk = g_vk;
+  if (!wm_virtual_keyboard_bar_open(win)) {
+    return false;
+  }
+  vk_bar_layout(vk, win);
+  if (phase == 0) { /* Down */
+    if (!BLI_rcti_isect_pt_v(&vk.rect, xy) || vk_point_is_owned(win, xy)) {
+      return false;
+    }
+    copy_v2_v2_int(vk.cursor, xy);
+    copy_v2_v2_int(vk.bar_down_xy, xy);
+    vk.bar_moved = false;
+    const rcti close_r = vk_bar_close_rect(vk);
+    vk.bar_close_pressed = BLI_rcti_isect_pt_v(&close_r, xy);
+    vk.bar_dragging = !vk.bar_close_pressed;
+    vk.bar_contact_device = device;
+    vk.bar_contact_id = id;
+    vk.bar_contact_active = true;
+    vk.bar_drag_offset[0] = xy[0] - vk.rect.xmin;
+    vk.bar_drag_offset[1] = xy[1] - vk.rect.ymin;
+    vk_tag_redraw(win);
+    return true;
+  }
+  if (!vk.bar_contact_active || vk.bar_contact_device != device || vk.bar_contact_id != id) {
+    return false;
+  }
+  copy_v2_v2_int(vk.cursor, xy);
+  if (phase == 1) { /* Motion */
+    const int dx = xy[0] - vk.bar_down_xy[0], dy = xy[1] - vk.bar_down_xy[1];
+    vk.bar_moved |= dx * dx + dy * dy > 25;
+    if (vk.bar_dragging && vk.bar_moved) {
+      vk.bar_pos[0] = float(xy[0] - vk.bar_drag_offset[0]);
+      vk.bar_pos[1] = float(xy[1] - vk.bar_drag_offset[1]);
+      vk_bar_layout(vk, win);
+    }
+    vk_tag_redraw(win);
+    return true;
+  }
+  /* Up or Cancel */
+  const bool on_bar = BLI_rcti_isect_pt_v(&vk.rect, xy);
+  const bool was_close = vk.bar_close_pressed;
+  const bool tap = phase == 2 && !vk.bar_moved;
+  vk.bar_dragging = false;
+  vk.bar_close_pressed = false;
+  vk.bar_contact_active = false;
+  if (was_close && tap && on_bar) {
+    vk_close(wm, win);
+    return true;
+  }
+  if (tap && on_bar) {
+    /* Tapping the bar brings the phone keyboard back if it was dismissed. */
+    vk_ime_show(win);
+  }
+  vk_tag_redraw(win);
+  return true;
 }
 
 void wm_virtual_keyboard_window_close(wmWindow *win)
@@ -1659,6 +1798,11 @@ bool wm_virtual_keyboard_ghost_event(wmWindowManager *wm,
       int xy[2] = {cd->x, cd->y};
       wm_cursor_position_from_ghost_screen_coords(win, &xy[0], &xy[1]);
       copy_v2_v2_int(vk.cursor, xy);
+      /* Captured touch drives the bar through wm_virtual_keyboard_bar_touch;
+       * its emulated cursor moves only mirror the same point. */
+      if (cd->is_touch && vk.bar_contact_active) {
+        return true;
+      }
       if (vk.bar_dragging) {
         const int dx = xy[0] - vk.bar_down_xy[0], dy = xy[1] - vk.bar_down_xy[1];
         vk.bar_moved |= dx * dx + dy * dy > 25;
@@ -1682,6 +1826,9 @@ bool wm_virtual_keyboard_ghost_event(wmWindowManager *wm,
       const GHOST_TEventButtonData *bd = static_cast<const GHOST_TEventButtonData *>(customdata);
       const bool on_bar = BLI_rcti_isect_pt_v(&vk.rect, vk.cursor) &&
                           !vk_point_is_owned(win, vk.cursor);
+      if (bd->is_touch && vk.bar_contact_active) {
+        return true;
+      }
       if (bd->button != GHOST_kButtonMaskLeft) {
         return on_bar;
       }
