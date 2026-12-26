@@ -7,8 +7,10 @@
  *
  * Android-specific creator entry point, used when Blender runs inside an APK.
  *
- * Blender is built as a shared library (libblender.so) which SDLActivity loads at startup,
- * calling the main entry point defined below.
+ * Blender is built as a shared library (libblender.so) which the
+ * NativeActivity BlenderActivity loads at startup; android_main in
+ * GHOST_AndroidMain.cc owns the frame loop and calls GHOST_android_launch
+ * below once the window exists.
  */
 
 #include <cstdio>
@@ -19,7 +21,6 @@
 #include <android/log.h>
 #include <unistd.h>
 
-#include <SDL3/SDL_main.h>
 
 #include "creator_intern.h"
 
@@ -65,30 +66,21 @@ static bool redirect_stdio_to_logcat()
 /** \name Entry Point
  * \{ */
 
-/* Renamed to SDL_main by <SDL3/SDL_main.h>, called by SDLActivity. */
-int main(int argc, char *argv[])
+/* Called by android_main (GHOST_AndroidMain.cc) on APP_CMD_INIT_WINDOW.
+ * Runs Blender init via creator_main, which hands the context back through
+ * GHOST_androidfinalize and returns; android_main then drives
+ * WM_main_loop_body per frame. */
+namespace blender {
+int GHOST_android_launch(int argc, const char **argv)
 {
   if (!redirect_stdio_to_logcat()) {
     __android_log_write(ANDROID_LOG_WARN,
                         BLENDER_LOG_TAG,
                         "creator: Failed to redirect stdio to Android system log.");
   }
-
-  /* Root of the extracted install tree, set by BlenderActivity. */
-  const char *extract_dir = getenv("BLENDER_ANDROID_EXTRACT_DIR");
-  if (extract_dir == nullptr) {
-    printf("creator: BLENDER_ANDROID_EXTRACT_DIR is not set.\n");
-    return EXIT_FAILURE;
-  }
-
-  /* Override argv[0] (the theorical program name) with a fake <install>/blender for
-   * appdir.cc to be able to infer the program_dirname and find the extracted install. */
-  const std::string argv0 = std::string(extract_dir) + "/blender";
-  argv[0] = const_cast<char *>(argv0.c_str());
-
   printf("creator: entering Blender main().\n");
-
-  return creator_main(argc, const_cast<const char **>(argv));
+  return ::creator_main(argc, argv);
 }
+}  // namespace blender
 
 /** \} */
