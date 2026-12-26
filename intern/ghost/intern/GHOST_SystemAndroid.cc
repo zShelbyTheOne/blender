@@ -40,6 +40,9 @@ static android_app *g_android_app = nullptr;
 
 /* Hold a finger this long without moving to get a right-click. */
 static constexpr uint64_t TOUCH_LONG_PRESS_MS = 500;
+/* Hold this long before dragging to get a left-button drag (gizmo/UI);
+ * moving sooner orbits. Must stay below TOUCH_LONG_PRESS_MS. */
+static constexpr uint64_t TOUCH_HOLD_DRAG_MS = 300;
 /* Movement past this (in pixels) makes the press a left-button drag. Sized for a
  * fingertip on a dense tablet panel, so resting jitter does not cancel a hold. */
 static constexpr int32_t TOUCH_SLOP_PX = 48;
@@ -335,7 +338,7 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     const int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, 0)));
     cursor_x_ = x;
     cursor_y_ = y;
-    meta_state_ = AMotionEvent_getMetaState(event);
+    meta_state_ = AMotionEvent_getMetaState(event) | latched_meta_;
     pushEvent(std::make_unique<GHOST_EventCursor>(
         getMilliSeconds(), GHOST_kEventCursorMove, window_, x, y, GHOST_TABLET_DATA_NONE));
 
@@ -381,7 +384,6 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
    * third finger is what buys the viewport a dedicated pan. Finish immediately when one of the
    * three fingers is lifted so a following two-finger gesture starts with clean state. */
   if (count >= 3) {
-    pad_active_ = false;
     if (!touch_pan_active_) {
       touchCancelPending();
     }
@@ -421,7 +423,6 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
    * scroll it. A gesture is never a click, so drop any press still waiting to
    * be classified. */
   if (count >= 2) {
-    pad_active_ = false;
     touchCancelPending();
     const float x0 = ghost_android_scale_input(AMotionEvent_getX(event, 0)),
                 y0 = ghost_android_scale_input(AMotionEvent_getY(event, 0));
@@ -492,101 +493,12 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
 
   gesture_active_ = false;
 
-  /* On proximity exit the stylus leaves range; report no tablet. */
-  /* Relative touchpad for a plain finger: drag moves the cursor by the finger
-   * delta (light acceleration), lift/reposition does not teleport it, and a tap
-   * never clicks -- the floating ball owns clicking. Stylus falls through to
-   * the absolute path below. */
-  {
-    const GHOST_TabletData pad_tablet = tablet_from_event(event);
-    if (pad_tablet.Active == GHOST_kTabletModeNone &&
-        tool_type != AMOTION_EVENT_TOOL_TYPE_MOUSE)
-    {
-      const float fx = ghost_android_scale_input(AMotionEvent_getX(event, 0));
-      const float fy = ghost_android_scale_input(AMotionEvent_getY(event, 0));
-      meta_state_ = AMotionEvent_getMetaState(event);
-      if (!pad_cursor_init_) {
-        uint32_t w = 0, h = 0;
-        getMainDisplayDimensions(w, h);
-        cursor_fx_ = float(w) * 0.5f;
-        cursor_fy_ = float(h) * 0.5f;
-        cursor_x_ = int32_t(cursor_fx_);
-        cursor_y_ = int32_t(cursor_fy_);
-        pad_cursor_init_ = true;
-      }
-      switch (action) {
-        case AMOTION_EVENT_ACTION_DOWN:
-          pad_active_ = true;
-          pad_drag_dist_ = 0.0f;
-          pad_last_x_ = fx;
-          pad_last_y_ = fy;
-          return 1;
-        case AMOTION_EVENT_ACTION_MOVE: {
-          if (!pad_active_) {
-            pad_active_ = true;
-            pad_last_x_ = fx;
-            pad_last_y_ = fy;
-            return 1;
-          }
-          const float dx = fx - pad_last_x_;
-          const float dy = fy - pad_last_y_;
-          pad_last_x_ = fx;
-          pad_last_y_ = fy;
-          const float dist = std::hypot(dx, dy);
-          pad_drag_dist_ += dist;
-          if (drag_armed_button_ >= 0 && !drag_button_down_ && pad_drag_dist_ > 6.0f) {
-            drag_button_down_ = true;
-            const GHOST_TButton mask = drag_armed_button_ == 2 ? GHOST_kButtonMaskMiddle :
-                                                                 GHOST_kButtonMaskLeft;
-            buttons_.set(mask, true);
-            pushEvent(std::make_unique<GHOST_EventButton>(getMilliSeconds(),
-                                                          GHOST_kEventButtonDown,
-                                                          window_,
-                                                          mask,
-                                                          GHOST_TABLET_DATA_NONE));
-          }
-          const float gain = 1.25f + std::min(0.75f, dist / 48.0f);
-          uint32_t w = 0, h = 0;
-          getMainDisplayDimensions(w, h);
-          cursor_fx_ = std::clamp(cursor_fx_ + dx * gain, 0.0f, float(std::max(w, 1u) - 1));
-          cursor_fy_ = std::clamp(cursor_fy_ + dy * gain, 0.0f, float(std::max(h, 1u) - 1));
-          cursor_x_ = int32_t(cursor_fx_);
-          cursor_y_ = int32_t(cursor_fy_);
-          pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
-                                                        GHOST_kEventCursorMove,
-                                                        window_,
-                                                        cursor_x_,
-                                                        cursor_y_,
-                                                        GHOST_TABLET_DATA_NONE));
-          return 1;
-        }
-        case AMOTION_EVENT_ACTION_UP:
-        case AMOTION_EVENT_ACTION_CANCEL:
-          pad_active_ = false;
-          if (drag_button_down_) {
-            drag_button_down_ = false;
-            const GHOST_TButton mask = drag_armed_button_ == 2 ? GHOST_kButtonMaskMiddle :
-                                                                 GHOST_kButtonMaskLeft;
-            buttons_.set(mask, false);
-            pushEvent(std::make_unique<GHOST_EventButton>(getMilliSeconds(),
-                                                          GHOST_kEventButtonUp,
-                                                          window_,
-                                                          mask,
-                                                          GHOST_TABLET_DATA_NONE));
-          }
-          return 1;
-        default:
-          return 1;
-      }
-    }
-  }
-
   const bool hover_exit = action == AMOTION_EVENT_ACTION_HOVER_EXIT;
   const GHOST_TabletData tablet = hover_exit ? GHOST_TABLET_DATA_NONE :
                                               tablet_from_event(event);
   int32_t x = int32_t(ghost_android_scale_input(AMotionEvent_getX(event, 0)));
   int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, 0)));
-  meta_state_ = AMotionEvent_getMetaState(event);
+  meta_state_ = AMotionEvent_getMetaState(event) | latched_meta_;
 
   /* A pointer that leaves proximity simply stops sending events, so reporting its last
    * position keeps the button under it highlighted and its tooltip on screen forever.
@@ -640,7 +552,12 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
       return 1;
 
     case AMOTION_EVENT_ACTION_MOVE:
-      /* Moving past the slop means a drag, which is always the left button. */
+      /* Base touch (Shelby, 26/12/2026): a drag that starts moving right away
+       * is the middle button, so one finger orbits the viewport instead of
+       * drawing a box selection. Holding still briefly first (past
+       * TOUCH_HOLD_DRAG_MS, before the long-press right-click) makes it the
+       * left button, which is what the transform gizmo, sliders and editor
+       * borders need. A tap stays a left click, a still hold a right click. */
       if (touch_pending_ && (abs(x - touch_down_x_) > TOUCH_SLOP_PX ||
                              abs(y - touch_down_y_) > TOUCH_SLOP_PX))
       {
@@ -657,7 +574,10 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
                                                       touch_down_x_,
                                                       touch_down_y_,
                                                       tablet));
-        touchSendButton(GHOST_kButtonMaskLeft, GHOST_kEventButtonDown);
+        touchSendButton(getMilliSeconds() - touch_down_time_ >= TOUCH_HOLD_DRAG_MS ?
+                            GHOST_kButtonMaskLeft :
+                            GHOST_kButtonMaskMiddle,
+                        GHOST_kEventButtonDown);
         pushEvent(std::make_unique<GHOST_EventCursor>(
             getMilliSeconds(), GHOST_kEventCursorMove, window_, x, y, tablet));
       }
@@ -806,7 +726,7 @@ static GHOST_TKey convertAndroidKey(int32_t keycode)
 
 int32_t GHOST_SystemAndroid::handleKeyEvent(AInputEvent *event)
 {
-  meta_state_ = AKeyEvent_getMetaState(event);
+  meta_state_ = AKeyEvent_getMetaState(event) | latched_meta_;
   const GHOST_TKey key = convertAndroidKey(AKeyEvent_getKeyCode(event));
   if (key == GHOST_kKeyUnknown) {
     return 0;
@@ -872,16 +792,23 @@ void GHOST_SystemAndroid::handleBallArm(int32_t button, bool armed)
   java_ball_events_.push_back({button, armed ? 1 : 2});
 }
 
+void GHOST_SystemAndroid::handleModifier(int32_t modifier, bool down)
+{
+  std::scoped_lock lock(java_input_mutex_);
+  java_modifier_events_.push_back({modifier, down});
+}
+
 void GHOST_SystemAndroid::drainJavaInput()
 {
   std::vector<std::string> text;
   std::vector<JavaKeyEvent> keys;
   std::vector<std::string> open_files;
   std::vector<JavaBallEvent> ball_events;
+  std::vector<JavaModifierEvent> modifier_events;
   {
     std::scoped_lock lock(java_input_mutex_);
     if (java_text_.empty() && java_keys_.empty() && java_open_files_.empty() &&
-        java_ball_events_.empty())
+        java_ball_events_.empty() && java_modifier_events_.empty())
     {
       return;
     }
@@ -889,6 +816,28 @@ void GHOST_SystemAndroid::drainJavaInput()
     keys.swap(java_keys_);
     open_files.swap(java_open_files_);
     ball_events.swap(java_ball_events_);
+    modifier_events.swap(java_modifier_events_);
+  }
+  for (const JavaModifierEvent &ev : modifier_events) {
+    /* Modifier wheel latch (0=ctrl, 1=alt, 2=shift): mirror into meta_state_
+     * and latched_meta_ so motion events do not clear it, and emit the key
+     * event Blender matches bindings against. */
+    const int32_t bit = ev.modifier == 0 ? AMETA_CTRL_ON :
+                        ev.modifier == 1 ? AMETA_ALT_ON : AMETA_SHIFT_ON;
+    const GHOST_TKey key = ev.modifier == 0 ? GHOST_kKeyLeftControl :
+                           ev.modifier == 1 ? GHOST_kKeyLeftAlt : GHOST_kKeyLeftShift;
+    if (ev.down) {
+      latched_meta_ |= bit;
+      meta_state_ |= bit;
+    }
+    else {
+      latched_meta_ &= ~bit;
+      meta_state_ &= ~bit;
+    }
+    if (window_) {
+      pushEvent(std::make_unique<GHOST_EventKey>(
+          getMilliSeconds(), ev.down ? GHOST_kEventKeyDown : GHOST_kEventKeyUp, window_, key, false));
+    }
   }
   for (const JavaBallEvent &ev : ball_events) {
     if (!window_) {
@@ -985,7 +934,7 @@ void GHOST_SystemAndroid::dispatchJavaKeyEvent(int32_t keycode, int32_t action, 
   if (!window_) {
     return;
   }
-  meta_state_ = meta_state;
+  meta_state_ = meta_state | latched_meta_;
   const GHOST_TKey key = convertAndroidKey(keycode);
   if (key == GHOST_kKeyUnknown) {
     return;
