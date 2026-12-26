@@ -7,6 +7,10 @@ package org.blender.blender;
 import android.app.NativeActivity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
 import android.content.pm.ActivityInfo;
 import android.content.res.AssetManager;
 import android.database.Cursor;
@@ -19,18 +23,23 @@ import android.os.storage.StorageVolume;
 import android.system.Os;
 import android.util.Log;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.KeyEvent;
+import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import java.io.File;
@@ -63,11 +72,15 @@ public class BlenderActivity extends NativeActivity {
   private static final String TAG = "Blender";
 
   private InputView inputView;
+  private BallView ballView;
 
   private native void nativeOnCommitText(String text);
   private native void nativeOnKey(int keycode, int action, int metaState);
   private native void nativeSetLogPath(String path);
   private native void nativeOpenMainFile(String path);
+  /* Floating click ball: button 0 = left, 1 = right, 2 = middle (arm only). */
+  private native void nativeOnBallClick(int button);
+  private native void nativeOnBallArm(int button, boolean armed);
 
   private String logPath = null;
 
@@ -93,6 +106,22 @@ public class BlenderActivity extends NativeActivity {
 
     inputView = new InputView(this);
     addContentView(inputView, new ViewGroup.LayoutParams(1, 1));
+
+    /* Shelby input slice 1: floating click ball. The screen itself is a
+     * relative touchpad (GHOST); clicking/dragging belongs to this ball.
+     * Tap = right click, double tap = left click, hold + drag on screen =
+     * left-button drag (gizmo/sliders), double-tap-and-hold + drag on screen =
+     * middle-button drag (orbit), press-hold + drag the ball = reposition it
+     * (position saved and restored). Small and translucent so Blender's own
+     * floating quick buttons stay reachable. */
+    ballView = new BallView(this);
+    int ballSize = (int)(56 * getResources().getDisplayMetrics().density);
+    FrameLayout.LayoutParams ballParams =
+        new FrameLayout.LayoutParams(ballSize, ballSize, Gravity.TOP | Gravity.LEFT);
+    SharedPreferences prefs = getSharedPreferences("shelby_input", MODE_PRIVATE);
+    ballParams.leftMargin = prefs.getInt("ball_x", ballSize);
+    ballParams.topMargin = prefs.getInt("ball_y", ballSize * 3);
+    addContentView(ballView, ballParams);
   }
 
   /* Scoped storage confines the app to its sandbox, but Blender opens and saves
@@ -630,6 +659,127 @@ public class BlenderActivity extends NativeActivity {
       InputMethodManager imm = (InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE);
       imm.hideSoftInputFromWindow(inputView.getWindowToken(), 0);
     });
+  }
+
+  /** Floating click ball overlay; see onCreate for the gesture map. */
+  private class BallView extends View {
+    private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private float downRawX, downRawY;
+    private int startLeft, startTop;
+    private boolean held;       /* Past the hold threshold: drag is armed. */
+    private boolean repositioning;
+    private boolean secondPress; /* This press followed a tap: double-tap path. */
+    private long lastTapUp;
+    private Runnable pendingSingleTap;
+    private Runnable holdRunnable;
+
+    BallView(Context context) {
+      super(context);
+      fill.setColor(Color.argb(150, 124, 58, 237)); /* Shelby purple. */
+      ring.setColor(Color.argb(220, 255, 255, 255));
+      ring.setStyle(Paint.Style.STROKE);
+      ring.setStrokeWidth(3f);
+    }
+
+    @Override
+    protected void onDraw(Canvas canvas) {
+      float r = Math.min(getWidth(), getHeight()) / 2f - 3f;
+      canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, r, fill);
+      canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, r, ring);
+    }
+
+    private void savePosition() {
+      FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)getLayoutParams();
+      getSharedPreferences("shelby_input", MODE_PRIVATE)
+          .edit()
+          .putInt("ball_x", lp.leftMargin)
+          .putInt("ball_y", lp.topMargin)
+          .apply();
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+      float density = getResources().getDisplayMetrics().density;
+      switch (event.getActionMasked()) {
+        case MotionEvent.ACTION_DOWN: {
+          downRawX = event.getRawX();
+          downRawY = event.getRawY();
+          FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)getLayoutParams();
+          startLeft = lp.leftMargin;
+          startTop = lp.topMargin;
+          held = false;
+          repositioning = false;
+          secondPress = pendingSingleTap != null;
+          if (secondPress) {
+            handler.removeCallbacks(pendingSingleTap);
+            pendingSingleTap = null;
+          }
+          holdRunnable = () -> {
+            held = true;
+            /* Arm only: GHOST emits the button when the screen finger drags,
+             * so dragging the ball itself to reposition never clicks. */
+            nativeOnBallArm(secondPress ? 2 : 0, true);
+            setAlpha(0.65f);
+          };
+          handler.postDelayed(holdRunnable, 350);
+          return true;
+        }
+        case MotionEvent.ACTION_MOVE: {
+          float dx = event.getRawX() - downRawX;
+          float dy = event.getRawY() - downRawY;
+          if (held && Math.hypot(dx, dy) > 24 * density) {
+            repositioning = true;
+          }
+          if (repositioning) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)getLayoutParams();
+            View parent = (View)getParent();
+            lp.leftMargin = Math.max(0, Math.min(startLeft + (int)dx,
+                                                 parent.getWidth() - getWidth()));
+            lp.topMargin = Math.max(0, Math.min(startTop + (int)dy,
+                                                parent.getHeight() - getHeight()));
+            setLayoutParams(lp);
+          }
+          return true;
+        }
+        case MotionEvent.ACTION_UP:
+        case MotionEvent.ACTION_CANCEL: {
+          if (holdRunnable != null) {
+            handler.removeCallbacks(holdRunnable);
+            holdRunnable = null;
+          }
+          setAlpha(1f);
+          if (held) {
+            nativeOnBallArm(secondPress ? 2 : 0, false);
+            if (repositioning) {
+              savePosition();
+            }
+            held = false;
+            repositioning = false;
+            return true;
+          }
+          if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            return true;
+          }
+          if (secondPress) {
+            secondPress = false;
+            nativeOnBallClick(0); /* Double tap = left. */
+          }
+          else {
+            /* Wait out the double-tap window before firing the right click. */
+            pendingSingleTap = () -> {
+              pendingSingleTap = null;
+              nativeOnBallClick(1); /* Single tap = right. */
+            };
+            handler.postDelayed(pendingSingleTap, 300);
+          }
+          return true;
+        }
+        default:
+          return true;
+      }
+    }
   }
 
   /** Invisible view whose InputConnection captures IME text. */
