@@ -88,7 +88,7 @@ cmake -S . -B "$BUILD" -G Ninja -C "$FEATURES" \
 # Fail in seconds, not after an hour of compiling the wrong profile: the
 # configured cache must match the requested config.
 if [ "$CONFIG" = lite ]; then
-  for _opt in WITH_CYCLES WITH_USD WITH_OPENVDB WITH_MATERIALX WITH_ALEMBIC \
+  for _opt in WITH_CYCLES WITH_EMBREE WITH_USD WITH_OPENVDB WITH_MATERIALX WITH_ALEMBIC \
               WITH_CODEC_FFMPEG WITH_LLVM WITH_COMPILER_SIMD; do
     if ! grep -q "^${_opt}:BOOL=OFF" "$BUILD/CMakeCache.txt"; then
       echo "[build_apk] ERROR: lite configure left $_opt enabled:" >&2
