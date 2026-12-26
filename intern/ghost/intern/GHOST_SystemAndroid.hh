@@ -81,6 +81,14 @@ class GHOST_SystemAndroid : public GHOST_System {
    * #GHOST_kEventOpenMainFile, answered by the window manager with `WM_OT_open_mainfile`. */
   void handleOpenMainFile(const char *path);
 
+  /* Floating click ball (BlenderActivity overlay): 0 = left, 1 = right.
+   * Single tap = right, double tap = left (Shelby's convention, 26/12/2026). */
+  void handleBallClick(int32_t button);
+  /* Hold-to-drag: arming only takes effect when the touchpad finger actually
+   * drags, so dragging the ball itself to reposition it never clicks.
+   * button: 0 = left (gizmo/sliders), 2 = middle (orbit). */
+  void handleBallArm(int32_t button, bool armed);
+
  private:
   GHOST_TSuccess init() override;
 
@@ -155,6 +163,16 @@ class GHOST_SystemAndroid : public GHOST_System {
    * before its tip touches down, and the two are indistinguishable at the time.
    * Parking the cursor immediately closed any open menu before the press could
    * land on it, so the park waits to see whether contact follows. */
+  /* Relative touchpad (Shelby input slice 1): one finger drags the cursor by
+   * delta, lifting/repositioning never teleports it, and a plain tap never
+   * clicks -- clicking belongs to the floating ball. Stylus/mouse stay absolute. */
+  bool pad_active_;
+  bool pad_cursor_init_;
+  float pad_last_x_, pad_last_y_;
+  float cursor_fx_, cursor_fy_;
+  float pad_drag_dist_;
+  int32_t drag_armed_button_; /* -1 none, 0 left, 2 middle. */
+  bool drag_button_down_;
   bool hover_exit_pending_;
   uint64_t hover_exit_time_;
   uint64_t touch_down_time_;
@@ -173,4 +191,6 @@ class GHOST_SystemAndroid : public GHOST_System {
   std::vector<std::string> java_text_;
   std::vector<JavaKeyEvent> java_keys_;
   std::vector<std::string> java_open_files_;
+  struct JavaBallEvent { int32_t button; int32_t kind; }; /* 0 click, 1 arm, 2 disarm. */
+  std::vector<JavaBallEvent> java_ball_events_;
 };
