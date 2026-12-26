@@ -88,6 +88,8 @@ class GHOST_SystemAndroid : public GHOST_System {
    * drags, so dragging the ball itself to reposition it never clicks.
    * button: 0 = left (gizmo/sliders), 2 = middle (orbit). */
   void handleBallArm(int32_t button, bool armed);
+  /* Modifier wheel latch from BlenderActivity: 0=ctrl, 1=alt, 2=shift. */
+  void handleModifier(int32_t modifier, bool down);
 
  private:
   GHOST_TSuccess init() override;
@@ -193,4 +195,7 @@ class GHOST_SystemAndroid : public GHOST_System {
   std::vector<std::string> java_open_files_;
   struct JavaBallEvent { int32_t button; int32_t kind; }; /* 0 click, 1 arm, 2 disarm. */
   std::vector<JavaBallEvent> java_ball_events_;
+  struct JavaModifierEvent { int32_t modifier; bool down; };
+  std::vector<JavaModifierEvent> java_modifier_events_;
+  int32_t latched_meta_ = 0; /* Wheel-latched modifiers, survive motion events. */
 };
