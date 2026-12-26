@@ -360,13 +360,24 @@ echo "[apk] bundled $(ls "$JNI" | wc -l | tr -d ' ') native libraries ($(du -sh 
 ( cd "$PAYLOAD" && zip -qr -X "$ASSETS/blender_runtime.zip" . )
 echo "[apk] runtime payload: $(du -sh "$ASSETS/blender_runtime.zip" | cut -f1)"
 
-echo "[apk] compiling BlenderActivity"
+echo "[apk] compiling BlenderActivity + SDL Java classes"
 mkdir -p "$STAGE/javac" "$STAGE/dex"
-"$JAVA_HOME/bin/javac" -classpath "$ANDROID_JAR" -source 17 -target 17 \
+# libSDL3.so JNI_OnLoad looks up org.libsdl.app.SDLActivity (and the HID /
+# audio / controller managers) by name; without the SDL Java classes in the
+# dex the app aborts at load with ClassNotFoundException (run #9 crash).
+# The sources ship in the tree under release/android; compile them in.
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -classpath "$ANDROID_JAR" \
+  -source 17 -target 17 \
   -d "$STAGE/javac" \
-  "$SCRIPT_DIR/app/src/main/java/org/blender/blender/BlenderActivity.java"
+  "$SCRIPT_DIR/app/src/main/java/org/blender/blender/BlenderActivity.java" \
+  "$REPO_ROOT"/release/android/app/src/main/java/org/libsdl/app/*.java
 "$BT/d8" --min-api "$ANDROID_API" --output "$STAGE/dex" \
   $(find "$STAGE/javac" -name '*.class')
+if ! grep -aq 'org/libsdl/app/SDLActivity' "$STAGE/dex/classes.dex"; then
+  echo "[apk] ERROR: classes.dex is missing org/libsdl/app/SDLActivity" >&2
+  exit 1
+fi
+echo "[apk] classes.dex: $(stat -c%s "$STAGE/dex/classes.dex") bytes (SDLActivity present)"
 
 echo "[apk] compiling resources (launcher icon)"
 RES_SRC="$SCRIPT_DIR/app/src/main/res"
