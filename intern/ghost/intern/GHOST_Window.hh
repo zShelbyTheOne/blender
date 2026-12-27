@@ -239,6 +239,16 @@ class GHOST_Window : public GHOST_IWindow {
     return touch_capture_ && touch_capture_(user_data_, x, y);
   }
 
+  void setTouchLatchCallback(TouchLatchFn callback) override
+  {
+    touch_latch_ = callback;
+  }
+
+  bool isTouchMouseLatched() const override
+  {
+    return touch_latch_ && touch_latch_(user_data_);
+  }
+
   /** \copydoc #GHOST_IWindow::getNativePixelSize */
   float getNativePixelSize() override
   {
@@ -349,6 +359,7 @@ class GHOST_Window : public GHOST_IWindow {
   /** The window user data */
   GHOST_TUserDataPtr user_data_;
   TouchCaptureFn touch_capture_ = nullptr;
+  TouchLatchFn touch_latch_ = nullptr;
 
   /** The current visibility of the cursor */
   bool cursor_visible_;
