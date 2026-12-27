@@ -262,6 +262,22 @@ struct wmWindow {
   char addmousemove = 0;
   char _pad1[7] = {};
 
+  /**
+   * Touch overlay positions in window pixels: modifier wheel center, mouse
+   * square frame corner and KEYBOARD text bar corner, in that order. Written
+   * only by Save Startup File, so they travel inside startup.blend with the
+   * rest of the interface, and read back only when a startup file is read.
+   * A pair of -1 means that control was never placed and keeps its default.
+   */
+  float touch_overlay_xy[6] = {-1, -1, -1, -1, -1, -1};
+  /**
+   * Set when #touch_overlay_xy was saved. Files written before these fields
+   * existed reconstruct them as zero, so this flag -- also zero there -- is
+   * what tells a saved position at the corner apart from no saved position.
+   */
+  char touch_overlay_saved = 0;
+  char _pad2[7] = {};
+
   /** Properties for stereoscopic displays. */
   struct Stereo3dFormat *stereo3d_format = nullptr;
 
