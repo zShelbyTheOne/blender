@@ -27,4 +27,15 @@ bool wm_modifier_wheel_event(
 void wm_modifier_wheel_popup(bContext *C, wmWindow *win, const int xy[2]);
 void wm_event_modifier_wheel_set(wmWindow *win, uint8_t modifiers, uint64_t time);
 void WM_OT_modifier_wheel_toggle(wmOperatorType *ot);
+/** Copy the wheel/square/bar positions into each window's DNA, right before the
+ * startup file is written, so they are saved inside startup.blend. */
+void wm_touch_overlay_positions_sync(wmWindowManager *wm);
+/** Restore the wheel/square/bar positions from the window's DNA after a startup
+ * file is read; defaults when the file has none saved. */
+void wm_touch_overlay_positions_apply(wmWindow *win);
+/* `wm_virtual_keyboard.cc`: the KEYBOARD text bar position, for the two above.
+ * Get returns false (and -1,-1) when the bar was never placed; set with -1,-1
+ * returns it to its default place. */
+bool wm_virtual_keyboard_bar_pos_get(float r_pos[2]);
+void wm_virtual_keyboard_bar_pos_set(const float pos[2]);
 }  // namespace blender
