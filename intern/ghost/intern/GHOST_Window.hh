@@ -249,6 +249,16 @@ class GHOST_Window : public GHOST_IWindow {
     return touch_latch_ && touch_latch_(user_data_);
   }
 
+  void setTouchTrackpadCallback(TouchLatchFn callback) override
+  {
+    touch_trackpad_ = callback;
+  }
+
+  bool isTouchTrackpad() const override
+  {
+    return touch_trackpad_ && touch_trackpad_(user_data_);
+  }
+
   /** \copydoc #GHOST_IWindow::getNativePixelSize */
   float getNativePixelSize() override
   {
@@ -360,6 +370,7 @@ class GHOST_Window : public GHOST_IWindow {
   GHOST_TUserDataPtr user_data_;
   TouchCaptureFn touch_capture_ = nullptr;
   TouchLatchFn touch_latch_ = nullptr;
+  TouchLatchFn touch_trackpad_ = nullptr;
 
   /** The current visibility of the cursor */
   bool cursor_visible_;
