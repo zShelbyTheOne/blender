@@ -154,6 +154,7 @@
 #include "wm.hh"
 #include "wm_event_system.hh"
 #include "wm_files.hh"
+#include "wm_modifier_wheel.hh"
 #include "wm_window.hh"
 
 #include "CLG_log.h"
@@ -814,6 +815,14 @@ static void wm_file_read_post(bContext *C,
         BKE_ntree_update_tag_id_changed(bmain, &scene.id);
       }
       BKE_ntree_update(*bmain);
+    }
+
+    if (is_startup_file) {
+      /* Wheel/square/bar places saved with the startup file (or defaults when
+       * it has none). Ordinary files never move the touch controls. */
+      for (wmWindow &win : wm->windows) {
+        wm_touch_overlay_positions_apply(&win);
+      }
     }
 
 #if 1
@@ -2682,6 +2691,10 @@ static wmOperatorStatus wm_homefile_write_exec(bContext *C, wmOperator *op)
   CLOG_INFO_NOCHECK(&LOG, "Writing startup file: \"%s\" ", filepath);
 
   ED_editors_flush_edits(bmain);
+
+  /* Touch overlay places go into the window DNA now, so this write carries
+   * them inside startup.blend; no other save touches them. */
+  wm_touch_overlay_positions_sync(wm);
 
   /* Force save as regular blend file. */
   fileflags = G.fileflags & ~G_FILE_COMPRESS;
