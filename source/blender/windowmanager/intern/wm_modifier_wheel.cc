@@ -580,28 +580,6 @@ static float2 square_frame_size()
   return {5.4f * u, 4.8f * u};
 }
 
-#ifdef __ANDROID__
-extern "C" int GHOST_android_ime_bottom_px();
-#endif
-
-/** Bottom strip the phone IME covers while the text bar is open. Exact height is
- * reported from Java WindowInsets through JNI; unreported falls back to a
- * conservative 45% of the window height. Zero when the bar is closed, so the
- * square is never displaced without the keyboard. */
-static float square_ime_zone(wmWindow *win, const int2 size)
-{
-  if (!wm_virtual_keyboard_bar_open(win)) {
-    return 0.0f;
-  }
-#ifdef __ANDROID__
-  const int reported = GHOST_android_ime_bottom_px();
-  if (reported > 0) {
-    return float(reported);
-  }
-#endif
-  return 0.45f * float(size[1]);
-}
-
 static void square_clamp(wmWindow *win)
 {
   Square &square = win->runtime->mouse_square;
@@ -623,32 +601,12 @@ static void square_clamp(wmWindow *win)
   if (!placed) {
     square.pos[0] = std::max(0.0f, size[0] - frame.x - square_unit());
     square.pos[1] = square_unit();
-    square.lifted = false;
   }
-  /* The square is born bottom-right, exactly where the phone IME opens over
-   * it: lift it above the keyboard while the text bar is open, and put it back
-   * when the bar closes unless the user dragged it while lifted. Nothing hid
-   * the square in code; it was drawn and captured behind the IME window. */
-  const float ime_zone = square_ime_zone(win, size);
-  if (ime_zone > 0.0f && !square.lifted && square.pos[1] < ime_zone) {
-    square.saved_pos[0] = square.pos[0];
-    square.saved_pos[1] = square.pos[1];
-    square.pos[1] = ime_zone;
-    square.lifted_pos[0] = square.pos[0];
-    square.lifted_pos[1] = square.pos[1];
-    square.lifted = true;
-  }
-  if (ime_zone == 0.0f && square.lifted) {
-    if (square.pos[0] == square.lifted_pos[0] && square.pos[1] == square.lifted_pos[1]) {
-      square.pos[0] = square.saved_pos[0];
-      square.pos[1] = square.saved_pos[1];
-    }
-    square.lifted = false;
-  }
+  /* No IME lift: the square stays exactly where the user left it, like the
+   * modifier wheel. The phone keyboard may cover it while the text bar is
+   * open; it never jumps and needs no restore. */
   square.pos[0] = std::clamp(square.pos[0], 0.0f, std::max(0.0f, size[0] - frame.x));
-  square.pos[1] = std::clamp(square.pos[1],
-                             std::min(ime_zone, std::max(0.0f, size[1] - frame.y)),
-                             std::max(0.0f, size[1] - frame.y));
+  square.pos[1] = std::clamp(square.pos[1], 0.0f, std::max(0.0f, size[1] - frame.y));
 }
 
 struct SquareLayout {
