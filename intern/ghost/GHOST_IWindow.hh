@@ -264,6 +264,17 @@ class GHOST_IWindow {
   virtual void setTouchCaptureCallback(TouchCaptureFn callback) = 0;
   virtual bool shouldCaptureTouch(int32_t x, int32_t y) const = 0;
 
+  /**
+   * Test whether a mouse button is latched down by a touch control (the mouse
+   * square's double-tap latch). While it is, the backend must report other
+   * fingers as plain cursor motion -- the button is already pressed -- instead
+   * of emulating a new button or a multi-finger gesture, and must not cancel
+   * the captured contact that latched it when the dragging finger arrives.
+   */
+  using TouchLatchFn = bool (*)(GHOST_TUserDataPtr);
+  virtual void setTouchLatchCallback(TouchLatchFn callback) = 0;
+  virtual bool isTouchMouseLatched() const = 0;
+
   virtual bool isDialog() const = 0;
 
   /***************************************************************************************
