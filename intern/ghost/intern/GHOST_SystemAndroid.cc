@@ -385,6 +385,173 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     return 1;
   }
 
+  /* Latched mouse button (mouse square double-tap, Shelby 26/12/2026): the
+   * button is already pressed, so a finger elsewhere on the screen drags with
+   * it held -- plain cursor motion following that finger, no emulated button,
+   * no orbit/pan/zoom classification, and the captured contact on the square
+   * is not cancelled by the dragging finger arriving. Taps on the captured
+   * controls themselves still go through the capture path below (that is how
+   * the button is unlatched, and how modifiers/letters stay reachable). */
+  const bool mouse_latched = window_->isTouchMouseLatched();
+  if ((mouse_latched || latch_drag_active_ || latch_ignored_id_ != -1) &&
+      tool_type == AMOTION_EVENT_TOOL_TYPE_FINGER)
+  {
+    const int32_t action_index = (AMotionEvent_getAction(event) &
+                                  AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                 AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    const auto pointer_xy = [&](const size_t i, int32_t &r_x, int32_t &r_y) {
+      r_x = int32_t(ghost_android_scale_input(AMotionEvent_getX(event, i)));
+      r_y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, i)));
+    };
+    if (count >= 2) {
+      if (action == AMOTION_EVENT_ACTION_POINTER_DOWN && !touch_captured_) {
+        /* A new finger on a captured control while the dragging finger is down
+         * still belongs to that control -- this is the double-tap that unlatches
+         * without lifting the dragging finger first, and modifier/letter taps
+         * stay reachable mid-drag. */
+        const int32_t down_id = AMotionEvent_getPointerId(event, size_t(action_index));
+        int32_t x, y;
+        pointer_xy(size_t(action_index), x, y);
+        if (down_id != latch_drag_id_ && window_->shouldCaptureTouch(x, y)) {
+          touch_captured_ = true;
+          touch_captured_id_ = down_id;
+          pushEvent(std::make_unique<GHOST_EventTouch>(
+              getMilliSeconds(),
+              window_,
+              GHOST_TEventTouchData{0, uint64_t(down_id), x, y, GHOST_TTouchPhase::Down}));
+          return 1;
+        }
+      }
+      if (mouse_latched && !latch_drag_active_) {
+        for (size_t i = 0; i < count; i++) {
+          const int32_t id = AMotionEvent_getPointerId(event, i);
+          if (id != touch_captured_id_ && id != latch_ignored_id_) {
+            latch_drag_active_ = true;
+            latch_drag_id_ = id;
+            break;
+          }
+        }
+      }
+      for (size_t i = 0; i < count; i++) {
+        const int32_t id = AMotionEvent_getPointerId(event, i);
+        if (id != touch_captured_id_ && id != latch_drag_id_) {
+          latch_ignored_id_ = id;
+        }
+      }
+      if (action == AMOTION_EVENT_ACTION_CANCEL) {
+        if (touch_captured_) {
+          pushEvent(std::make_unique<GHOST_EventTouch>(
+              getMilliSeconds(),
+              window_,
+              GHOST_TEventTouchData{
+                  0, uint64_t(touch_captured_id_), cursor_x_, cursor_y_,
+                  GHOST_TTouchPhase::Cancel}));
+          touch_captured_ = false;
+          touch_captured_id_ = -1;
+        }
+        latch_drag_active_ = false;
+        latch_drag_id_ = -1;
+        latch_ignored_id_ = -1;
+        return 1;
+      }
+      if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
+        const int32_t up_id = AMotionEvent_getPointerId(event, size_t(action_index));
+        int32_t x, y;
+        pointer_xy(size_t(action_index), x, y);
+        if (up_id == latch_drag_id_) {
+          if (mouse_latched) {
+            latchDragCursor(x, y);
+          }
+          latch_drag_active_ = false;
+          latch_drag_id_ = -1;
+        }
+        else if (up_id == touch_captured_id_) {
+          pushEvent(std::make_unique<GHOST_EventTouch>(
+              getMilliSeconds(),
+              window_,
+              GHOST_TEventTouchData{
+                  0, uint64_t(up_id), x, y, GHOST_TTouchPhase::Up}));
+          touch_captured_ = false;
+          touch_captured_id_ = -1;
+        }
+        else if (up_id == latch_ignored_id_) {
+          latch_ignored_id_ = -1;
+        }
+        return 1;
+      }
+      if (!mouse_latched) {
+        /* Unlatched while fingers are still down: swallow the rest of this
+         * contact set instead of letting it become a gesture mid-drag. The
+         * captured contact is cancelled once so its owner sees an end. */
+        if (touch_captured_) {
+          pushEvent(std::make_unique<GHOST_EventTouch>(
+              getMilliSeconds(),
+              window_,
+              GHOST_TEventTouchData{
+                  0, uint64_t(touch_captured_id_), cursor_x_, cursor_y_,
+                  GHOST_TTouchPhase::Cancel}));
+          touch_captured_ = false;
+          touch_captured_id_ = -1;
+        }
+        return 1;
+      }
+      for (size_t i = 0; i < count; i++) {
+        const int32_t id = AMotionEvent_getPointerId(event, i);
+        int32_t x, y;
+        pointer_xy(i, x, y);
+        if (id == latch_drag_id_) {
+          latchDragCursor(x, y);
+        }
+        else if (id == touch_captured_id_) {
+          pushEvent(std::make_unique<GHOST_EventTouch>(
+              getMilliSeconds(),
+              window_,
+              GHOST_TEventTouchData{0, uint64_t(id), x, y, GHOST_TTouchPhase::Motion}));
+        }
+      }
+      return 1;
+    }
+    if (count == 1) {
+      const int32_t id = AMotionEvent_getPointerId(event, 0);
+      int32_t x, y;
+      pointer_xy(0, x, y);
+      if (id == latch_ignored_id_ && action != AMOTION_EVENT_ACTION_DOWN) {
+        if (action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_CANCEL) {
+          latch_ignored_id_ = -1;
+        }
+        return 1;
+      }
+      if (!touch_captured_ && (mouse_latched || latch_drag_active_)) {
+        if (action == AMOTION_EVENT_ACTION_DOWN && window_->shouldCaptureTouch(x, y))
+        {
+          /* A tap on the square/wheel/bar while latched belongs to that
+           * control; fall through to the capture path below. */
+          latch_drag_active_ = false;
+          latch_drag_id_ = -1;
+          latch_ignored_id_ = -1;
+        }
+        else {
+          if (action == AMOTION_EVENT_ACTION_DOWN) {
+            latch_drag_active_ = true;
+            latch_drag_id_ = id;
+            latch_ignored_id_ = -1;
+            touchCancelPending();
+          }
+          if (id == latch_drag_id_) {
+            latchDragCursor(x, y);
+            if (action == AMOTION_EVENT_ACTION_UP ||
+                action == AMOTION_EVENT_ACTION_CANCEL)
+            {
+              latch_drag_active_ = false;
+              latch_drag_id_ = -1;
+            }
+            return 1;
+          }
+        }
+      }
+    }
+  }
+
   /* A second finger ends a captured contact (modifier wheel) as a cancel, so
    * the wheel never keeps a contact whose release it will not see, and the
    * multi-finger gesture below starts clean. */
@@ -675,6 +842,25 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     default:
       return 1;
   }
+}
+
+void GHOST_SystemAndroid::latchDragCursor(int32_t x, int32_t y)
+{
+  cursor_x_ = x;
+  cursor_y_ = y;
+  /* Motion only, marked as touch like every other finger motion: the latched
+   * press is already in Blender's event state, so this is a drag with the
+   * button held, and no hover is left behind when the finger lifts. */
+  pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                GHOST_kEventCursorMove,
+                                                window_,
+                                                x,
+                                                y,
+                                                GHOST_TABLET_DATA_NONE,
+                                                false,
+                                                0,
+                                                0,
+                                                true));
 }
 
 void GHOST_SystemAndroid::touchSendButton(GHOST_TButton mask, GHOST_TEventType type)
