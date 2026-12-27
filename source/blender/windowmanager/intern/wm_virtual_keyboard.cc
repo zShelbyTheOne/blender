@@ -457,6 +457,8 @@ struct VirtualKeyboard {
   float bar_saved_pos[2] = {-1.0f, -1.0f};
   float bar_lifted_pos[2] = {-1.0f, -1.0f};
   bool bar_lifted = false;
+  /** User dragged the bar: free placement, no IME lift/clamp fighting the drag. */
+  bool bar_user_placed = false;
   bool bar_close_pressed = false;
   int bar_drag_offset[2] = {0, 0};
   int bar_down_xy[2] = {0, 0};
@@ -795,7 +797,7 @@ static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
    * keyboard opens over it. Remember where it was so closing restores it,
    * unless the user drags it while lifted. */
   const float ime_zone = vk_ime_zone_px(win);
-  if (!vk.bar_lifted && vk.bar_pos[1] < ime_zone) {
+  if (!vk.bar_user_placed && !vk.bar_lifted && vk.bar_pos[1] < ime_zone) {
     vk.bar_saved_pos[0] = vk.bar_pos[0];
     vk.bar_saved_pos[1] = vk.bar_pos[1];
     vk.bar_pos[1] = ime_zone;
@@ -803,8 +805,12 @@ static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
     vk.bar_lifted_pos[1] = vk.bar_pos[1];
     vk.bar_lifted = true;
   }
+  /* Free drag in every direction once the user grabs the bar: no IME floor
+   * clamping it to a horizontal rail above the keyboard. */
   vk.bar_pos[1] = clamp_f(vk.bar_pos[1],
-                          min_ff(ime_zone, max_ff(0.0f, float(win_h - bar_h))),
+                          vk.bar_user_placed ? 0.0f :
+                                               min_ff(ime_zone,
+                                                      max_ff(0.0f, float(win_h - bar_h))),
                           max_ff(0.0f, float(win_h - bar_h)));
   vk.rect.xmin = int(vk.bar_pos[0]);
   vk.rect.xmax = vk.rect.xmin + bar_w;
@@ -1474,6 +1480,7 @@ static void vk_close(wmWindowManager *wm, wmWindow *win)
       }
       vk.bar_lifted = false;
     }
+    vk.bar_user_placed = false;
   }
   vk.open = false;
   vk.win = nullptr;
@@ -1623,6 +1630,7 @@ bool wm_virtual_keyboard_bar_touch(wmWindowManager *wm,
     const int dx = xy[0] - vk.bar_down_xy[0], dy = xy[1] - vk.bar_down_xy[1];
     vk.bar_moved |= dx * dx + dy * dy > 25;
     if (vk.bar_dragging && vk.bar_moved) {
+      vk.bar_user_placed = true;
       vk.bar_pos[0] = float(xy[0] - vk.bar_drag_offset[0]);
       vk.bar_pos[1] = float(xy[1] - vk.bar_drag_offset[1]);
       vk_bar_layout(vk, win);
@@ -1807,6 +1815,7 @@ bool wm_virtual_keyboard_ghost_event(wmWindowManager *wm,
         const int dx = xy[0] - vk.bar_down_xy[0], dy = xy[1] - vk.bar_down_xy[1];
         vk.bar_moved |= dx * dx + dy * dy > 25;
         if (vk.bar_moved) {
+          vk.bar_user_placed = true;
           vk.bar_pos[0] = float(xy[0] - vk.bar_drag_offset[0]);
           vk.bar_pos[1] = float(xy[1] - vk.bar_drag_offset[1]);
           vk_bar_layout(vk, win);
