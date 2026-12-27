@@ -168,6 +168,16 @@ class GHOST_SystemAndroid : public GHOST_System {
    * with the drag finger still down cannot turn it into a fresh press or a
    * gesture. A third finger is ignored until it lifts. */
   void latchDragCursor(int32_t x, int32_t y);
+  /* Relative cursor motion shared by the latched-button drag and trackpad
+   * mode: anchorRelative() remembers where the finger landed and where the
+   * cursor was, relativeCursorMove() advances the cursor by the finger's
+   * delta (light acceleration, precise when slow) clamped to the window.
+   * The cursor never jumps to where the finger landed. */
+  void anchorRelative(float finger_x, float finger_y);
+  void relativeCursorMove(float finger_x, float finger_y);
+  /* Trackpad mode as last seen in processEvents(), to center the cursor
+   * once when the mode is turned on. */
+  bool trackpad_prev_ = false;
   bool latch_drag_active_ = false;
   int32_t latch_drag_id_ = -1;
   int32_t latch_ignored_id_ = -1;
