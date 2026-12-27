@@ -55,7 +55,8 @@ static bool square_contact(wmWindow *win,
                            uint64_t device,
                            uint64_t id,
                            GHOST_TTouchPhase phase,
-                           const int xy[2]);
+                           const int xy[2],
+                           uint64_t time);
 static void square_draw(wmWindow *win);
 static bke::WindowRuntime::MouseSquare::Part square_hit_test(wmWindow *win,
                                                              const int xy[2],
@@ -185,6 +186,19 @@ static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
   return square_hit_test(win, xy, &letter) != bke::WindowRuntime::MouseSquare::Part::None;
 }
 
+/**
+ * GHOST asks this on every finger motion: while a mouse-square button is latched
+ * down, a finger landing elsewhere on the screen is the dragging finger and must
+ * move the cursor with the button pressed, not start the usual touch emulation
+ * (orbit/left-drag classification, two-finger gestures) or cancel the captured
+ * contact on the square.
+ */
+static bool square_mouse_latched(void *user_data)
+{
+  wmWindow *win = static_cast<wmWindow *>(user_data);
+  return win && win->runtime->mouse_square.latched_buttons != 0;
+}
+
 void wm_modifier_wheel_init(wmWindow *win)
 {
   Wheel &wheel = win->runtime->modifier_wheel;
@@ -206,6 +220,8 @@ void wm_modifier_wheel_init(wmWindow *win)
   }
   static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
       ->setTouchCaptureCallback(wheel_capture_touch);
+  static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
+      ->setTouchLatchCallback(square_mouse_latched);
 }
 
 static bool wheel_has_modal_interaction(const wmWindow *win)
@@ -347,6 +363,9 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
     square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Right, false);
   }
   square.held_buttons = 0;
+  square.latched_buttons = 0;
+  square.last_tap_time[0] = square.last_tap_time[1] = 0;
+  square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
   square.contacts.clear();
   square.letters_open = false;
   wheel.hover = Button::None;
@@ -368,7 +387,7 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     wm_cursor_position_from_ghost_client_coords(win, &xy[0], &xy[1]);
     if (!wm_virtual_keyboard_bar_touch(
             wm, win, touch.device_id, touch.contact_id, int(touch.phase), xy) &&
-        !square_contact(win, touch.device_id, touch.contact_id, touch.phase, xy))
+        !square_contact(win, touch.device_id, touch.contact_id, touch.phase, xy, time))
     {
       wheel_contact(win, touch.device_id, touch.contact_id, false, touch.phase, xy, time);
     }
@@ -748,11 +767,20 @@ static void square_send_letter(wmWindow *win, const int index)
   WM_event_add(win, &event);
 }
 
+/* Double-tap timing for the mouse buttons: the second tap must land within this
+ * long of the first tap lifting, and a tap itself may last at most this long.
+ * A plain tap is never delayed waiting to see whether a second one comes: it
+ * clicks on contact and releases on lift exactly as before, and the second tap
+ * of a double-tap presses again and stays down (latched). */
+static constexpr uint64_t square_double_tap_window_ms = 350;
+static constexpr uint64_t square_tap_max_ms = 500;
+
 static bool square_contact(wmWindow *win,
                            const uint64_t device,
                            const uint64_t id,
                            const GHOST_TTouchPhase phase,
-                           const int xy[2])
+                           const int xy[2],
+                           const uint64_t time)
 {
   Square &square = win->runtime->mouse_square;
   int index = -1;
@@ -781,11 +809,40 @@ static bool square_contact(wmWindow *win,
     contact.origin[0] = square.pos[0];
     contact.origin[1] = square.pos[1];
     contact.scroll0 = square.scroll;
-    square.contacts.append(contact);
+    contact.down_time = time;
     if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
-      square.held_buttons |= part == SquarePart::Left ? 1u : 2u;
-      square_send_mouse(win, part, true);
+      const int button = part == SquarePart::Left ? 0 : 1;
+      const uint32_t bit = 1u << button;
+      if (square.latched_buttons & bit) {
+        /* Already held down by the latch: this contact sends nothing. If it is
+         * the second tap of a pair, it lets go right on contact, so the release
+         * is felt immediately instead of after the tap completes. */
+        contact.latched_tap = true;
+        if (square.unlatch_tap_time[button] != 0 &&
+            time - square.unlatch_tap_time[button] <= square_double_tap_window_ms)
+        {
+          square.unlatch_tap_time[button] = 0;
+          square.latched_buttons &= ~bit;
+          square.held_buttons &= ~bit;
+          square_send_mouse(win, part, false);
+        }
+      }
+      else {
+        square.held_buttons |= bit;
+        square_send_mouse(win, part, true);
+        if (square.last_tap_time[button] != 0 &&
+            time - square.last_tap_time[button] <= square_double_tap_window_ms)
+        {
+          /* Second tap of a double-tap: this press stays down after the finger
+           * lifts, highlighted like a latched modifier, until a double-tap on
+           * the same button (or focus loss / wheel toggle) releases it. */
+          square.last_tap_time[button] = 0;
+          square.latched_buttons |= bit;
+          contact.latch_press = true;
+        }
+      }
     }
+    square.contacts.append(contact);
     wheel_redraw(win);
     return true;
   }
@@ -812,10 +869,31 @@ static bool square_contact(wmWindow *win,
     const SquarePart part = contact.part;
     const int letter = contact.letter;
     const bool tap = phase == GHOST_TTouchPhase::Up && !contact.moved;
+    const bool latch_press = contact.latch_press;
+    const bool latched_tap = contact.latched_tap;
+    const bool short_tap = tap && time - contact.down_time <= square_tap_max_ms;
     square.contacts.remove_and_reorder(index);
     if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
-      square.held_buttons &= ~(part == SquarePart::Left ? 1u : 2u);
-      square_send_mouse(win, part, false);
+      const int button = part == SquarePart::Left ? 0 : 1;
+      const uint32_t bit = 1u << button;
+      if (latch_press) {
+        /* The finger that latched the button lifts (or is cancelled because the
+         * dragging finger arrived): the press stays. Nothing is sent. */
+      }
+      else if (latched_tap) {
+        /* A tap on the latched button only arms the unlatch pair; a hold or a
+         * slide disarms it, so letting go always takes two clean taps. */
+        square.unlatch_tap_time[button] =
+            (short_tap && (square.latched_buttons & bit)) ? time : 0;
+      }
+      else {
+        square.held_buttons &= ~bit;
+        square_send_mouse(win, part, false);
+        /* Only a clean short tap can be the first half of a double-tap: a hold
+         * that dragged something, released and pressed again quickly must not
+         * latch by accident. */
+        square.last_tap_time[button] = short_tap ? time : 0;
+      }
     }
     else if (tap && part == SquarePart::Rect) {
       square.letters_open = !square.letters_open;
@@ -939,6 +1017,8 @@ static void square_draw(wmWindow *win)
       {layout.right, SquarePart::Right, ICON_MOUSE_RMB},
   };
   for (const auto &button : buttons) {
+    /* Held includes latched: a double-tapped button stays in the selected
+     * colors after the finger lifts, exactly like a latched Ctrl/Alt/Shift. */
     const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
     rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
     square_draw_box(button.rect, fill, outline, 0.35f * u);
@@ -1029,6 +1109,75 @@ void wm_modifier_wheel_draw(wmWindow *win)
   GPU_blend(GPU_BLEND_NONE);
   square_draw(win);
 }
+
+/* -------------------------------------------------------------------- */
+/** \name Touch overlay positions in the startup file (Shelby, 27/12/2026)
+ *
+ * The modifier wheel, the mouse square and the KEYBOARD text bar keep their
+ * places across app restarts only when the user says so, through the same
+ * gesture that saves the rest of the interface: File > Defaults > Save Startup
+ * File. The positions live in the window's DNA (#wmWindow::touch_overlay_xy),
+ * so they are written inside startup.blend itself -- no sidecar file -- and are
+ * read back when a startup file is read. Opening an ordinary .blend never moves
+ * the controls, and a startup file saved before these fields existed (or a
+ * factory startup) has #wmWindow::touch_overlay_saved clear, which restores the
+ * default places. Positions are window pixels; the existing draw/layout clamps
+ * pull them back inside if the window changed size or orientation since.
+ * \{ */
+
+void wm_touch_overlay_positions_sync(wmWindowManager *wm)
+{
+  float bar_pos[2] = {-1.0f, -1.0f};
+  wm_virtual_keyboard_bar_pos_get(bar_pos);
+  for (wmWindow &win : wm->windows) {
+    const Wheel &wheel = win.runtime->modifier_wheel;
+    const Square &square = win.runtime->mouse_square;
+    float *xy = win.touch_overlay_xy;
+    xy[0] = wheel.center[0] < 0.0f ? -1.0f : wheel.center[0];
+    xy[1] = wheel.center[0] < 0.0f ? -1.0f : wheel.center[1];
+    xy[2] = square.pos[0];
+    xy[3] = square.pos[1];
+    xy[4] = bar_pos[0];
+    xy[5] = bar_pos[1];
+    win.touch_overlay_saved = 1;
+  }
+}
+
+void wm_touch_overlay_positions_apply(wmWindow *win)
+{
+  Wheel &wheel = win->runtime->modifier_wheel;
+  Square &square = win->runtime->mouse_square;
+  /* A startup file replaces the whole context: a button latched in the previous
+   * one must not survive as a phantom press (or a stuck highlight) in the new
+   * one. Cleared silently, as the handlers that saw the press are already gone. */
+  square.held_buttons = 0;
+  square.latched_buttons = 0;
+  square.last_tap_time[0] = square.last_tap_time[1] = 0;
+  square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
+  square.contacts.clear();
+  square.letters_open = false;
+
+  const float *xy = win->touch_overlay_xy;
+  const auto saved_pair = [&](const int i, float r_pos[2]) {
+    if (win->touch_overlay_saved && std::isfinite(xy[i]) && std::isfinite(xy[i + 1]) &&
+        xy[i] >= 0.0f && xy[i + 1] >= 0.0f)
+    {
+      r_pos[0] = xy[i];
+      r_pos[1] = xy[i + 1];
+    }
+    else {
+      r_pos[0] = r_pos[1] = -1.0f;
+    }
+  };
+  saved_pair(0, wheel.center);
+  saved_pair(2, square.pos);
+  float bar_pos[2];
+  saved_pair(4, bar_pos);
+  wm_virtual_keyboard_bar_pos_set(bar_pos);
+  wheel_redraw(win);
+}
+
+/** \} */
 
 static wmOperatorStatus modifier_wheel_toggle_exec(bContext *C, wmOperator * /*op*/)
 {
