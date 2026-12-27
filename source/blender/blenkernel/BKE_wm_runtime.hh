@@ -292,6 +292,13 @@ struct WindowRuntime {
       float origin[2];
       float scroll0 = 0.0f;
       bool moved = false;
+      /** When the contact landed, for tap/double-tap timing of the mouse buttons. */
+      uint64_t down_time = 0;
+      /** This contact latched its button (double-tap): lifting it must not release. */
+      bool latch_press = false;
+      /** This contact landed on an already latched button: it sends no press or
+       * release of its own, it only counts toward the double-tap that unlatches. */
+      bool latched_tap = false;
     };
     bool enabled = false;
     bool letters_open = false;
@@ -303,7 +310,20 @@ struct WindowRuntime {
     float lifted_pos[2] = {-1.0f, -1.0f};
     bool lifted = false;
     float scroll = 0.0f;
+    /** Bit 0 left, bit 1 right: a press was sent and no release yet. A latched
+     * button stays in here after the finger lifts, which is what keeps it drawn
+     * highlighted like a latched Ctrl/Alt/Shift on the modifier wheel. */
     uint32_t held_buttons = 0;
+    /** Subset of #held_buttons latched by double-tap (Shelby, 26/12/2026): one tap
+     * is a normal click, two taps hold the button down so another finger can drag
+     * with it pressed, two taps again let go. Left and right latch independently. */
+    uint32_t latched_buttons = 0;
+    /** Release time of the last plain tap per button (0 left, 1 right), the first
+     * half of a possible double-tap. Zero when there is no tap to pair with. */
+    uint64_t last_tap_time[2] = {0, 0};
+    /** Release time of the first swallowed tap on a latched button, waiting for
+     * the second tap that unlatches. Zero when not waiting. */
+    uint64_t unlatch_tap_time[2] = {0, 0};
     Vector<Contact> contacts;
   } mouse_square;
 
