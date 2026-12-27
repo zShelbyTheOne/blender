@@ -160,6 +160,17 @@ class GHOST_SystemAndroid : public GHOST_System {
    * dragging the handle jumped by the touch slop. */
   bool touch_captured_ = false;
   int32_t touch_captured_id_ = -1;
+  /* Latched mouse button (mouse square double-tap): while the window manager
+   * reports a button latched down, another finger is the dragging finger. It
+   * only moves the cursor -- the press already happened -- and it neither
+   * cancels the captured contact nor starts a two/three-finger gesture. The
+   * drag state outlives the latch itself until that finger lifts, so unlatching
+   * with the drag finger still down cannot turn it into a fresh press or a
+   * gesture. A third finger is ignored until it lifts. */
+  void latchDragCursor(int32_t x, int32_t y);
+  bool latch_drag_active_ = false;
+  int32_t latch_drag_id_ = -1;
+  int32_t latch_ignored_id_ = -1;
   bool touch_pending_;          /* Finger down, button not decided yet. */
   bool touch_button_down_;      /* A button was emitted and is still held. */
   GHOST_TButton touch_button_;  /* Which button was emitted. */
