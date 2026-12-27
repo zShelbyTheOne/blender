@@ -302,6 +302,12 @@ struct WindowRuntime {
     };
     bool enabled = false;
     bool letters_open = false;
+    /** Relative trackpad mode (Shelby, 27/12/2026): one finger moves the
+     * cursor by delta, Winlator-style, instead of the absolute touch base.
+     * Toggled by holding the letters rectangle still; always off when the
+     * app opens and after a startup file is read, so the approved base is
+     * what greets him. GHOST reads it through the touch-trackpad callback. */
+    bool trackpad = false;
     /** Frame bottom-left in window pixels, -1 until first placed. */
     float pos[2] = {-1.0f, -1.0f};
     /** Position before the square was lifted above the phone IME, and where the lift put it.
