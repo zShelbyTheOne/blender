@@ -68,6 +68,7 @@
 
 #include "wm.hh"
 #include "wm_event_system.hh"
+#include "wm_modifier_wheel.hh"
 #include "wm_window.hh"
 #include "wm_window_private.hh"
 
@@ -1131,21 +1132,35 @@ static void vk_draw_cb(const wmWindow *win, void * /*customdata*/)
     rctf panel;
     BLI_rctf_rcti_copy(&panel, &vk.rect);
     vk_draw_round_rect(pos, panel, BLI_rctf_size_y(&panel) * 0.28f, VK_COL_PANEL);
-    /* Close button at the right end. */
+    /* Close button at the right end. The X is two thick strokes built from the
+     * close rect's center with one half-size for both axes, so all four tips
+     * are the same length and the mark is centered by construction. The old
+     * one-pixel lines rasterized unevenly -- the right tips came out shorter
+     * than the left ones on the phone (Shelby, 26/12/2026). */
     const rcti close_r = vk_bar_close_rect(vk);
-    rctf close_f;
-    BLI_rctf_rcti_copy(&close_f, &close_r);
-    const float inset = BLI_rctf_size_y(&close_f) * 0.32f;
-    close_f.xmin += inset;
-    close_f.xmax -= inset;
-    close_f.ymin += inset;
-    close_f.ymax -= inset;
+    const float close_cx = (float(close_r.xmin) + float(close_r.xmax)) * 0.5f;
+    const float close_cy = (float(close_r.ymin) + float(close_r.ymax)) * 0.5f;
+    const float close_half = min_ff(float(BLI_rcti_size_x(&close_r)),
+                                    float(BLI_rcti_size_y(&close_r))) *
+                             0.18f;
+    const float close_thick = max_ff(1.5f * vk_scale(), close_half * 0.34f);
     immUniformColor4fv(VK_COL_TEXT_DIM);
-    immBegin(GPU_PRIM_LINES, 4);
-    immVertex2f(pos, close_f.xmin, close_f.ymin);
-    immVertex2f(pos, close_f.xmax, close_f.ymax);
-    immVertex2f(pos, close_f.xmin, close_f.ymax);
-    immVertex2f(pos, close_f.xmax, close_f.ymin);
+    immBegin(GPU_PRIM_TRIS, 12);
+    for (const float sign : {1.0f, -1.0f}) {
+      /* Stroke from (cx-half, cy-sign*half) to (cx+half, cy+sign*half), widened
+       * perpendicular to itself; both strokes share the same geometry mirrored,
+       * so neither side can come out shorter. */
+      const float px = close_thick * 0.5f * 0.7071f;
+      const float py = sign * px;
+      const float x0 = close_cx - close_half, y0 = close_cy - sign * close_half;
+      const float x1 = close_cx + close_half, y1 = close_cy + sign * close_half;
+      immVertex2f(pos, x0 - px, y0 + py);
+      immVertex2f(pos, x0 + px, y0 - py);
+      immVertex2f(pos, x1 + px, y1 - py);
+      immVertex2f(pos, x0 - px, y0 + py);
+      immVertex2f(pos, x1 + px, y1 - py);
+      immVertex2f(pos, x1 - px, y1 + py);
+    }
     immEnd();
     immUnbindProgram();
     /* The text: the live field when one is editing, else the typed mirror. */
@@ -1574,6 +1589,37 @@ void WM_virtual_keyboard_toggle(wmWindowManager *wm, wmWindow *win)
 bool wm_virtual_keyboard_bar_open(const wmWindow *win)
 {
   return g_vk.open && g_vk.bar_mode && g_vk.win == win;
+}
+
+bool wm_virtual_keyboard_bar_pos_get(float r_pos[2])
+{
+  VirtualKeyboard &vk = g_vk;
+  /* While the bar is lifted above the phone IME and untouched there, its real
+   * place is the one it will return to, not the lifted one. */
+  const bool lifted_untouched = vk.bar_lifted && vk.bar_pos[0] == vk.bar_lifted_pos[0] &&
+                                vk.bar_pos[1] == vk.bar_lifted_pos[1];
+  const float *pos = lifted_untouched ? vk.bar_saved_pos : vk.bar_pos;
+  r_pos[0] = pos[0];
+  r_pos[1] = pos[1];
+  return pos[0] >= 0.0f && pos[1] >= 0.0f;
+}
+
+void wm_virtual_keyboard_bar_pos_set(const float pos[2])
+{
+  VirtualKeyboard &vk = g_vk;
+  vk.bar_pos[0] = pos[0];
+  vk.bar_pos[1] = pos[1];
+  /* A restored place is not a user drag: the IME lift may still raise the bar
+   * into view when it opens, and closing returns it to the restored place.
+   * Layout clamps it inside the window on the next draw/open. */
+  vk.bar_user_placed = false;
+  vk.bar_lifted = false;
+  vk.bar_saved_pos[0] = vk.bar_saved_pos[1] = -1.0f;
+  vk.bar_lifted_pos[0] = vk.bar_lifted_pos[1] = -1.0f;
+  if (vk.open && vk.bar_mode && vk.win) {
+    vk_bar_layout(vk, vk.win);
+    vk_tag_redraw(vk.win);
+  }
 }
 
 bool wm_virtual_keyboard_bar_capture(const wmWindow *win, const int xy[2])
