@@ -275,6 +275,16 @@ class GHOST_IWindow {
   virtual void setTouchLatchCallback(TouchLatchFn callback) = 0;
   virtual bool isTouchMouseLatched() const = 0;
 
+  /**
+   * Test whether relative trackpad mode is on (the mouse square's hold on
+   * the letters rectangle). While it is, the backend reports one finger as
+   * relative cursor motion with tap/hold clicks at the cursor, instead of
+   * the absolute touch emulation. Captured controls and multi-finger
+   * gestures keep their usual paths.
+   */
+  virtual void setTouchTrackpadCallback(TouchLatchFn callback) = 0;
+  virtual bool isTouchTrackpad() const = 0;
+
   virtual bool isDialog() const = 0;
 
   /***************************************************************************************
