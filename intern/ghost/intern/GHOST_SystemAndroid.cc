@@ -132,6 +132,34 @@ bool GHOST_SystemAndroid::processEvents(bool /*waitForEvent*/)
   /* Soft-keyboard input arrives on the Android UI thread; dispatch it here. */
   drainJavaInput();
 
+  /* Trackpad mode just turned on: start the cursor at the window center,
+   * where the marker is easy to find, instead of wherever the last absolute
+   * touch parked it (usually on the mouse square itself). */
+  if (window_) {
+    const bool trackpad = window_->isTouchTrackpad();
+    if (trackpad && !trackpad_prev_) {
+      uint32_t width = 0, height = 0;
+      getMainDisplayDimensions(width, height);
+      if (width > 0 && height > 0) {
+        cursor_x_ = int32_t(width / 2);
+        cursor_y_ = int32_t(height / 2);
+        cursor_fx_ = float(cursor_x_);
+        cursor_fy_ = float(cursor_y_);
+        pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                      GHOST_kEventCursorMove,
+                                                      window_,
+                                                      cursor_x_,
+                                                      cursor_y_,
+                                                      GHOST_TABLET_DATA_NONE,
+                                                      false,
+                                                      0,
+                                                      0,
+                                                      true));
+      }
+    }
+    trackpad_prev_ = trackpad;
+  }
+
   /* A finger held still emits no events, so the long-press is timed here. */
   touchLongPressCheck();
   hoverExitCheck();
@@ -452,6 +480,7 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         latch_drag_active_ = false;
         latch_drag_id_ = -1;
         latch_ignored_id_ = -1;
+        pad_active_ = false;
         return 1;
       }
       if (action == AMOTION_EVENT_ACTION_POINTER_UP) {
@@ -464,6 +493,7 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
           }
           latch_drag_active_ = false;
           latch_drag_id_ = -1;
+          pad_active_ = false;
         }
         else if (up_id == touch_captured_id_) {
           pushEvent(std::make_unique<GHOST_EventTouch>(
@@ -493,6 +523,7 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
           touch_captured_ = false;
           touch_captured_id_ = -1;
         }
+        pad_active_ = false;
         return 1;
       }
       for (size_t i = 0; i < count; i++) {
@@ -544,6 +575,7 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
             {
               latch_drag_active_ = false;
               latch_drag_id_ = -1;
+              pad_active_ = false;
             }
             return 1;
           }
@@ -701,8 +733,12 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
       touchCancelPending();
     }
     if (touch_captured_) {
-      cursor_x_ = x;
-      cursor_y_ = y;
+      /* In trackpad mode the cursor stays where it was: tapping a control
+       * must not drag the relative cursor onto the control itself. */
+      if (!window_->isTouchTrackpad()) {
+        cursor_x_ = x;
+        cursor_y_ = y;
+      }
       const GHOST_TTouchPhase phase = action == AMOTION_EVENT_ACTION_DOWN ?
                                           GHOST_TTouchPhase::Down :
                                       action == AMOTION_EVENT_ACTION_UP ?
@@ -719,6 +755,54 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         touch_captured_id_ = -1;
       }
       return 1;
+    }
+  }
+
+  /* Trackpad mode (Shelby, 27/12/2026): one finger moves the cursor by
+   * delta, Winlator-style, and clicks land at the cursor -- a short tap is a
+   * left click there, holding still is a right click there (timed in
+   * touchLongPressCheck), dragging only moves the cursor. Captured controls
+   * above and two/three-finger gestures keep their usual paths, and a
+   * stylus stays absolute. The finger's landing point never teleports the
+   * cursor: the first contact only anchors. */
+  if (!hover_exit && tablet.Active == GHOST_kTabletModeNone && window_->isTouchTrackpad()) {
+    touch_tablet_ = tablet;
+    switch (action) {
+      case AMOTION_EVENT_ACTION_DOWN:
+        hover_exit_pending_ = false;
+        touch_pending_ = true;
+        touch_down_time_ = getMilliSeconds();
+        touch_down_x_ = x;
+        touch_down_y_ = y;
+        pad_drag_dist_ = 0.0f;
+        anchorRelative(float(x), float(y));
+        return 1;
+      case AMOTION_EVENT_ACTION_MOVE:
+        if (!pad_active_) {
+          anchorRelative(float(x), float(y));
+          return 1;
+        }
+        relativeCursorMove(float(x), float(y));
+        if (touch_pending_ && pad_drag_dist_ > float(TOUCH_SLOP_PX)) {
+          /* It travelled: a cursor drag, not a tap waiting to click. */
+          touch_pending_ = false;
+        }
+        return 1;
+      case AMOTION_EVENT_ACTION_UP:
+      case AMOTION_EVENT_ACTION_CANCEL:
+        if (touch_pending_ && action == AMOTION_EVENT_ACTION_UP) {
+          /* Short tap without travelling: left click at the cursor. */
+          touch_pending_ = false;
+          touchSendButton(GHOST_kButtonMaskLeft, GHOST_kEventButtonDown);
+        }
+        touch_pending_ = false;
+        if (touch_button_down_) {
+          touchSendButton(touch_button_, GHOST_kEventButtonUp);
+        }
+        pad_active_ = false;
+        return 1;
+      default:
+        return 1;
     }
   }
 
@@ -844,23 +928,60 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
   }
 }
 
-void GHOST_SystemAndroid::latchDragCursor(int32_t x, int32_t y)
+void GHOST_SystemAndroid::anchorRelative(float finger_x, float finger_y)
 {
-  cursor_x_ = x;
-  cursor_y_ = y;
-  /* Motion only, marked as touch like every other finger motion: the latched
-   * press is already in Blender's event state, so this is a drag with the
-   * button held, and no hover is left behind when the finger lifts. */
+  pad_last_x_ = finger_x;
+  pad_last_y_ = finger_y;
+  uint32_t width = 0, height = 0;
+  getMainDisplayDimensions(width, height);
+  cursor_fx_ = cursor_x_ >= 0 ? float(cursor_x_) : float(width / 2);
+  cursor_fy_ = cursor_y_ >= 0 ? float(cursor_y_) : float(height / 2);
+  pad_active_ = true;
+}
+
+void GHOST_SystemAndroid::relativeCursorMove(float finger_x, float finger_y)
+{
+  const float dx = finger_x - pad_last_x_;
+  const float dy = finger_y - pad_last_y_;
+  pad_last_x_ = finger_x;
+  pad_last_y_ = finger_y;
+  pad_drag_dist_ += std::hypot(dx, dy);
+  /* Light acceleration: slow movement is precise (below 1:1), a fast swipe
+   * crosses the screen without lifting the finger again. */
+  const float speed = std::hypot(dx, dy);
+  const float gain = speed < 2.0f ? 0.6f : speed < 8.0f ? 1.0f : speed < 20.0f ? 1.4f : 1.8f;
+  uint32_t width = 0, height = 0;
+  getMainDisplayDimensions(width, height);
+  cursor_fx_ = std::clamp(cursor_fx_ + dx * gain, 0.0f, float(std::max(width, 1u) - 1));
+  cursor_fy_ = std::clamp(cursor_fy_ + dy * gain, 0.0f, float(std::max(height, 1u) - 1));
+  cursor_x_ = int32_t(std::lround(cursor_fx_));
+  cursor_y_ = int32_t(std::lround(cursor_fy_));
+  /* Motion only, marked as touch like every other finger motion, so no
+   * hover is left behind when the finger lifts. */
   pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
                                                 GHOST_kEventCursorMove,
                                                 window_,
-                                                x,
-                                                y,
+                                                cursor_x_,
+                                                cursor_y_,
                                                 GHOST_TABLET_DATA_NONE,
                                                 false,
                                                 0,
                                                 0,
                                                 true));
+}
+
+void GHOST_SystemAndroid::latchDragCursor(int32_t x, int32_t y)
+{
+  /* Relative since run #24 (both modes): the first call only anchors, so
+   * the cursor parts from where it was instead of jumping to where the
+   * dragging finger landed -- the known limit of the latched drag. The
+   * latched press is already in Blender's event state, so the motion that
+   * follows is a drag with the button held. */
+  if (!pad_active_) {
+    anchorRelative(float(x), float(y));
+    return;
+  }
+  relativeCursorMove(float(x), float(y));
 }
 
 void GHOST_SystemAndroid::touchSendButton(GHOST_TButton mask, GHOST_TEventType type)
@@ -938,8 +1059,15 @@ void GHOST_SystemAndroid::touchLongPressCheck()
    * turning that into a right click half a second in is what made a border impossible to drag
    * with a finger while a stylus, whose press is sent on contact, had no trouble. Leave the press
    * pending: the slop decides, or the finger lifts and it becomes a tap. */
-  if (abs(cursor_x_ - touch_down_x_) > TOUCH_LONG_PRESS_MOVE_PX ||
-      abs(cursor_y_ - touch_down_y_) > TOUCH_LONG_PRESS_MOVE_PX)
+  if (window_ && window_->isTouchTrackpad()) {
+    /* The cursor sits away from the finger by design; travel is what tells
+     * a hold from a slow drag here. */
+    if (pad_drag_dist_ > float(TOUCH_LONG_PRESS_MOVE_PX)) {
+      return;
+    }
+  }
+  else if (abs(cursor_x_ - touch_down_x_) > TOUCH_LONG_PRESS_MOVE_PX ||
+           abs(cursor_y_ - touch_down_y_) > TOUCH_LONG_PRESS_MOVE_PX)
   {
     return;
   }
@@ -951,6 +1079,7 @@ void GHOST_SystemAndroid::touchLongPressCheck()
 void GHOST_SystemAndroid::touchCancelPending()
 {
   touch_pending_ = false;
+  pad_active_ = false;
   if (touch_button_down_) {
     touchSendButton(touch_button_, GHOST_kEventButtonUp);
   }
