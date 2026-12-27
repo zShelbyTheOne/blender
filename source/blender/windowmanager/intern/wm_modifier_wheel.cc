@@ -199,6 +199,15 @@ static bool square_mouse_latched(void *user_data)
   return win && win->runtime->mouse_square.latched_buttons != 0;
 }
 
+/** GHOST asks this on every finger motion: while trackpad mode is on, one
+ * finger moves the cursor relative to where it already is (Winlator-style),
+ * with tap/hold clicks at the cursor instead of where the finger landed. */
+static bool square_trackpad(void *user_data)
+{
+  wmWindow *win = static_cast<wmWindow *>(user_data);
+  return win && win->runtime->mouse_square.trackpad;
+}
+
 void wm_modifier_wheel_init(wmWindow *win)
 {
   Wheel &wheel = win->runtime->modifier_wheel;
@@ -222,6 +231,8 @@ void wm_modifier_wheel_init(wmWindow *win)
       ->setTouchCaptureCallback(wheel_capture_touch);
   static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
       ->setTouchLatchCallback(square_mouse_latched);
+  static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
+      ->setTouchTrackpadCallback(square_trackpad);
 }
 
 static bool wheel_has_modal_interaction(const wmWindow *win)
@@ -368,6 +379,7 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
   square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
   square.contacts.clear();
   square.letters_open = false;
+  square.trackpad = false;
   wheel.hover = Button::None;
   wheel.pointer_buttons = 0;
   wheel.pen_down = false;
@@ -774,6 +786,8 @@ static void square_send_letter(wmWindow *win, const int index)
  * of a double-tap presses again and stays down (latched). */
 static constexpr uint64_t square_double_tap_window_ms = 350;
 static constexpr uint64_t square_tap_max_ms = 500;
+/* Holding the letters rectangle still this long toggles trackpad mode. */
+static constexpr uint64_t square_trackpad_hold_ms = 500;
 
 static bool square_contact(wmWindow *win,
                            const uint64_t device,
@@ -896,7 +910,16 @@ static bool square_contact(wmWindow *win,
       }
     }
     else if (tap && part == SquarePart::Rect) {
-      square.letters_open = !square.letters_open;
+      if (time - contact.down_time >= square_trackpad_hold_ms) {
+        /* Held still on the rectangle: relative trackpad on/off. A short tap
+         * keeps opening the letters, dragging keeps repositioning; the mode
+         * flips on release, when the hold is known to have been still. */
+        square.trackpad = !square.trackpad;
+        square.letters_open = false;
+      }
+      else {
+        square.letters_open = !square.letters_open;
+      }
       square.scroll = 0.0f;
     }
     else if (tap && part == SquarePart::Letter && letter >= 0) {
@@ -997,10 +1020,14 @@ static void square_draw(wmWindow *win)
   const SquareLayout layout = square_layout(win);
   const uiWidgetColors &colors = ui::theme::theme_get()->tui.wcol_toolbar_item;
   float frame_fill[4], fill[4], outline[4];
-  rgba_uchar_to_float(frame_fill, colors.inner);
+  /* Trackpad mode on: the whole frame takes the selected colors, like a
+   * latched modifier, so the mode is visible at a glance. */
+  rgba_uchar_to_float(frame_fill, square.trackpad ? colors.inner_sel : colors.inner);
   frame_fill[3] = 0.92f;
-  for (int i = 0; i < 3; i++) {
-    frame_fill[i] *= 0.55f;
+  if (!square.trackpad) {
+    for (int i = 0; i < 3; i++) {
+      frame_fill[i] *= 0.55f;
+    }
   }
   rgba_uchar_to_float(outline, colors.outline);
   const float u = square_unit();
@@ -1036,10 +1063,10 @@ static void square_draw(wmWindow *win)
                     held);
   }
 
-  rgba_uchar_to_float(fill, square.letters_open ? colors.inner_sel : colors.inner);
+  const bool rect_active = square.letters_open || square.trackpad;
+  rgba_uchar_to_float(fill, rect_active ? colors.inner_sel : colors.inner);
   square_draw_box(layout.rect, fill, outline, 0.35f * u);
-  square_draw_keyboard_glyph(layout.rect,
-                             square.letters_open ? colors.text_sel : colors.text);
+  square_draw_keyboard_glyph(layout.rect, rect_active ? colors.text_sel : colors.text);
 
   if (square.letters_open) {
     square_draw_box(layout.panel, frame_fill, outline, 0.45f * u);
@@ -1074,6 +1101,38 @@ static void square_draw(wmWindow *win)
                       pressed);
     }
     GPU_scissor_test(false);
+  }
+  if (square.trackpad) {
+    /* Cursor marker: a small ring with cross ticks at the cursor, so he can
+     * see where the relative cursor sits without it covering the scene. */
+    const int2 size = WM_window_native_pixel_size(win);
+    const float cx = std::clamp(float(win->runtime->eventstate->xy[0]), 0.0f, float(size[0]));
+    const float cy = std::clamp(float(win->runtime->eventstate->xy[1]), 0.0f, float(size[1]));
+    const float r = 0.38f * u;
+    float col[4];
+    rgba_uchar_to_float(col, colors.text_sel);
+    GPUVertFormat *format = immVertexFormat();
+    const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+    immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+    immUniformColor4fv(col);
+    constexpr int segments = 24;
+    immBegin(GPU_PRIM_LINE_STRIP, segments + 1);
+    for (int i = 0; i <= segments; i++) {
+      const float angle = DEG2RADF(360.0f * float(i) / float(segments));
+      immVertex2f(pos, cx + r * std::cos(angle), cy + r * std::sin(angle));
+    }
+    immEnd();
+    immBegin(GPU_PRIM_LINES, 8);
+    immVertex2f(pos, cx - r * 1.5f, cy);
+    immVertex2f(pos, cx - r * 0.5f, cy);
+    immVertex2f(pos, cx + r * 0.5f, cy);
+    immVertex2f(pos, cx + r * 1.5f, cy);
+    immVertex2f(pos, cx, cy - r * 1.5f);
+    immVertex2f(pos, cx, cy - r * 0.5f);
+    immVertex2f(pos, cx, cy + r * 0.5f);
+    immVertex2f(pos, cx, cy + r * 1.5f);
+    immEnd();
+    immUnbindProgram();
   }
   GPU_blend(GPU_BLEND_NONE);
 }
@@ -1156,6 +1215,9 @@ void wm_touch_overlay_positions_apply(wmWindow *win)
   square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
   square.contacts.clear();
   square.letters_open = false;
+  /* Trackpad mode never survives into a new context: the approved absolute
+   * base is what greets him, he turns the trackpad on when he wants it. */
+  square.trackpad = false;
 
   const float *xy = win->touch_overlay_xy;
   const auto saved_pair = [&](const int i, float r_pos[2]) {
