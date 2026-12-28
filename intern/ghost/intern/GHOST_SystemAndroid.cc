@@ -413,6 +413,90 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     return 1;
   }
 
+  /* Direct-touch regions (XYZ globe / KEYBOARD button, Shelby 28/12/2026):
+   * separated from the screen mode, the finger itself acts there. A contact
+   * landing in one presses the left button absolutely at the finger and
+   * drags it, in trackpad mode and with a button latched alike; captured
+   * controls still win where they overlap. A second finger ends the direct
+   * contact cleanly and the usual gestures take over from there. */
+  if (tool_type == AMOTION_EVENT_TOOL_TYPE_FINGER && direct_touch_id_ == -1 &&
+      action == AMOTION_EVENT_ACTION_DOWN && count == 1)
+  {
+    const int32_t x = int32_t(ghost_android_scale_input(AMotionEvent_getX(event, 0)));
+    const int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, 0)));
+    if (!window_->shouldCaptureTouch(x, y) && window_->isTouchDirectRegion(x, y)) {
+      direct_touch_id_ = AMotionEvent_getPointerId(event, 0);
+      touchCancelPending();
+      cursor_x_ = x;
+      cursor_y_ = y;
+      cursor_fx_ = float(x);
+      cursor_fy_ = float(y);
+      meta_state_ = AMotionEvent_getMetaState(event) | latched_meta_;
+      pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                    GHOST_kEventCursorMove,
+                                                    window_,
+                                                    x,
+                                                    y,
+                                                    GHOST_TABLET_DATA_NONE,
+                                                    false,
+                                                    0,
+                                                    0,
+                                                    true));
+      touch_tablet_ = GHOST_TABLET_DATA_NONE;
+      touchSendButton(GHOST_kButtonMaskLeft, GHOST_kEventButtonDown);
+      return 1;
+    }
+  }
+  if (direct_touch_id_ != -1 && tool_type == AMOTION_EVENT_TOOL_TYPE_FINGER) {
+    const int32_t action_index = (AMotionEvent_getAction(event) &
+                                  AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >>
+                                 AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    bool direct_present = false;
+    for (size_t i = 0; i < count; i++) {
+      if (AMotionEvent_getPointerId(event, i) == direct_touch_id_) {
+        direct_present = true;
+        const int32_t x = int32_t(ghost_android_scale_input(AMotionEvent_getX(event, i)));
+        const int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, i)));
+        cursor_x_ = x;
+        cursor_y_ = y;
+        cursor_fx_ = float(x);
+        cursor_fy_ = float(y);
+        pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                      GHOST_kEventCursorMove,
+                                                      window_,
+                                                      x,
+                                                      y,
+                                                      GHOST_TABLET_DATA_NONE,
+                                                      false,
+                                                      0,
+                                                      0,
+                                                      true));
+        break;
+      }
+    }
+    const bool direct_up = (action == AMOTION_EVENT_ACTION_UP ||
+                            action == AMOTION_EVENT_ACTION_CANCEL ||
+                            (action == AMOTION_EVENT_ACTION_POINTER_UP &&
+                             AMotionEvent_getPointerId(event, size_t(action_index)) ==
+                                 direct_touch_id_));
+    if (direct_up || !direct_present || count >= 2) {
+      if (touch_button_down_ && touch_button_ == GHOST_kButtonMaskLeft) {
+        touchSendButton(GHOST_kButtonMaskLeft, GHOST_kEventButtonUp);
+      }
+      direct_touch_id_ = -1;
+      if (count < 2) {
+        pushEvent(std::make_unique<GHOST_Event>(
+            getMilliSeconds(), GHOST_kEventCursorHoverClear, window_));
+        return 1;
+      }
+      /* Second finger arrived: fall through to the gesture paths with the
+       * direct press already released. */
+    }
+    else {
+      return 1;
+    }
+  }
+
   /* Latched mouse button (mouse square double-tap, Shelby 26/12/2026): the
    * button is already pressed, so a finger elsewhere on the screen drags with
    * it held -- plain cursor motion following that finger, no emulated button,
