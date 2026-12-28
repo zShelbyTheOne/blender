@@ -160,6 +160,11 @@ class GHOST_SystemAndroid : public GHOST_System {
    * dragging the handle jumped by the touch slop. */
   bool touch_captured_ = false;
   int32_t touch_captured_id_ = -1;
+  /* Direct-touch contact (XYZ globe / KEYBOARD button, Shelby 28/12/2026):
+   * separated from the screen mode, this finger presses and drags the left
+   * button absolutely where it lands, even in trackpad mode or with a
+   * button latched. -1 when no direct contact is down. */
+  int32_t direct_touch_id_ = -1;
   /* Latched mouse button (mouse square double-tap): while the window manager
    * reports a button latched down, another finger is the dragging finger. It
    * only moves the cursor -- the press already happened -- and it neither
