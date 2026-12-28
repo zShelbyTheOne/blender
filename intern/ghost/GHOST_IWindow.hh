@@ -285,6 +285,17 @@ class GHOST_IWindow {
   virtual void setTouchTrackpadCallback(TouchLatchFn callback) = 0;
   virtual bool isTouchTrackpad() const = 0;
 
+  /**
+   * Test whether a new contact lands on a direct-touch region (the XYZ
+   * navigation globe, the KEYBOARD status-bar button): separated from the
+   * screen mode, the finger itself acts there -- absolute left press/drag
+   * at the finger -- even while relative trackpad mode is on or a mouse
+   * button is latched. Coordinates are relative to the top left of the
+   * window client area, like the capture test.
+   */
+  virtual void setTouchDirectCallback(TouchCaptureFn callback) = 0;
+  virtual bool isTouchDirectRegion(int32_t x, int32_t y) const = 0;
+
   virtual bool isDialog() const = 0;
 
   /***************************************************************************************
