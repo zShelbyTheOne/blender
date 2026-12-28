@@ -489,7 +489,8 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         pointer_xy(size_t(action_index), x, y);
         if (up_id == latch_drag_id_) {
           if (mouse_latched) {
-            latchDragCursor(x, y);
+            latchDragCursor(ghost_android_scale_input(AMotionEvent_getX(event, size_t(action_index))),
+                            ghost_android_scale_input(AMotionEvent_getY(event, size_t(action_index))));
           }
           latch_drag_active_ = false;
           latch_drag_id_ = -1;
@@ -531,7 +532,8 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         int32_t x, y;
         pointer_xy(i, x, y);
         if (id == latch_drag_id_) {
-          latchDragCursor(x, y);
+          latchDragCursor(ghost_android_scale_input(AMotionEvent_getX(event, i)),
+                          ghost_android_scale_input(AMotionEvent_getY(event, i)));
         }
         else if (id == touch_captured_id_) {
           pushEvent(std::make_unique<GHOST_EventTouch>(
@@ -569,7 +571,8 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
             touchCancelPending();
           }
           if (id == latch_drag_id_) {
-            latchDragCursor(x, y);
+            latchDragCursor(ghost_android_scale_input(AMotionEvent_getX(event, 0)),
+                            ghost_android_scale_input(AMotionEvent_getY(event, 0)));
             if (action == AMOTION_EVENT_ACTION_UP ||
                 action == AMOTION_EVENT_ACTION_CANCEL)
             {
@@ -775,14 +778,21 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         touch_down_x_ = x;
         touch_down_y_ = y;
         pad_drag_dist_ = 0.0f;
-        anchorRelative(float(x), float(y));
+        /* Float finger position: x/y above are truncated to int after the
+         * render-scale division, which quantizes a slow drag into 0/1px
+         * steps and starves the relative cursor (run #24 report: the
+         * marker barely moved). The fraction must survive into the delta. */
+        anchorRelative(ghost_android_scale_input(AMotionEvent_getX(event, 0)),
+                       ghost_android_scale_input(AMotionEvent_getY(event, 0)));
         return 1;
       case AMOTION_EVENT_ACTION_MOVE:
         if (!pad_active_) {
-          anchorRelative(float(x), float(y));
+          anchorRelative(ghost_android_scale_input(AMotionEvent_getX(event, 0)),
+                         ghost_android_scale_input(AMotionEvent_getY(event, 0)));
           return 1;
         }
-        relativeCursorMove(float(x), float(y));
+        relativeCursorMove(ghost_android_scale_input(AMotionEvent_getX(event, 0)),
+                           ghost_android_scale_input(AMotionEvent_getY(event, 0)));
         if (touch_pending_ && pad_drag_dist_ > float(TOUCH_SLOP_PX)) {
           /* It travelled: a cursor drag, not a tap waiting to click. */
           touch_pending_ = false;
@@ -946,16 +956,25 @@ void GHOST_SystemAndroid::relativeCursorMove(float finger_x, float finger_y)
   pad_last_x_ = finger_x;
   pad_last_y_ = finger_y;
   pad_drag_dist_ += std::hypot(dx, dy);
-  /* Light acceleration: slow movement is precise (below 1:1), a fast swipe
-   * crosses the screen without lifting the finger again. */
+  /* Acceleration (run #25): near 1:1 even when slow, so a slow continuous
+   * drag moves proportionally with no dead zone -- the old stepped curve
+   * started at 0.6x on already render-scaled deltas and the marker felt
+   * stuck. A fast swipe still crosses the screen without re-lifting. */
   const float speed = std::hypot(dx, dy);
-  const float gain = speed < 2.0f ? 0.6f : speed < 8.0f ? 1.0f : speed < 20.0f ? 1.4f : 1.8f;
+  const float gain = std::clamp(0.95f + speed * 0.045f, 0.95f, 2.4f);
   uint32_t width = 0, height = 0;
   getMainDisplayDimensions(width, height);
   cursor_fx_ = std::clamp(cursor_fx_ + dx * gain, 0.0f, float(std::max(width, 1u) - 1));
   cursor_fy_ = std::clamp(cursor_fy_ + dy * gain, 0.0f, float(std::max(height, 1u) - 1));
-  cursor_x_ = int32_t(std::lround(cursor_fx_));
-  cursor_y_ = int32_t(std::lround(cursor_fy_));
+  const int32_t new_x = int32_t(std::lround(cursor_fx_));
+  const int32_t new_y = int32_t(std::lround(cursor_fy_));
+  if (new_x == cursor_x_ && new_y == cursor_y_) {
+    /* Sub-pixel remainder stays accumulated in cursor_fx_/fy_; emitting a
+     * motion event for an unchanged pixel only costs a redraw. */
+    return;
+  }
+  cursor_x_ = new_x;
+  cursor_y_ = new_y;
   /* Motion only, marked as touch like every other finger motion, so no
    * hover is left behind when the finger lifts. */
   pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
@@ -970,7 +989,7 @@ void GHOST_SystemAndroid::relativeCursorMove(float finger_x, float finger_y)
                                                 true));
 }
 
-void GHOST_SystemAndroid::latchDragCursor(int32_t x, int32_t y)
+void GHOST_SystemAndroid::latchDragCursor(float x, float y)
 {
   /* Relative since run #24 (both modes): the first call only anchors, so
    * the cursor parts from where it was instead of jumping to where the
@@ -978,10 +997,10 @@ void GHOST_SystemAndroid::latchDragCursor(int32_t x, int32_t y)
    * latched press is already in Blender's event state, so the motion that
    * follows is a drag with the button held. */
   if (!pad_active_) {
-    anchorRelative(float(x), float(y));
+    anchorRelative(x, y);
     return;
   }
-  relativeCursorMove(float(x), float(y));
+  relativeCursorMove(x, y);
 }
 
 void GHOST_SystemAndroid::touchSendButton(GHOST_TButton mask, GHOST_TEventType type)
