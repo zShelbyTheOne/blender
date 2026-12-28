@@ -414,6 +414,17 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
   }
   if (type == GHOST_kEventCursorMove) {
     const auto &cursor = *static_cast<const GHOST_TEventCursorData *>(data);
+    /* Trackpad motion is touch-flagged, so nothing downstream tags a
+     * redraw for it: no button is held, hover is touch-suppressed, and the
+     * cursor marker only repainted on incidental redraws -- the run #24
+     * report of a marker at almost 0 fps that barely moved, even though
+     * the cursor position itself was advancing. Tag the screen draw here
+     * (region buffers are blitted, not re-rendered) and let the event
+     * continue to the editors, so this works in every editor, sculpt
+     * included. */
+    if (cursor.is_touch && win->runtime->mouse_square.trackpad) {
+      wheel_redraw(win);
+    }
     /* Modifier wheel ignores pen input. */
     if (cursor.is_touch || cursor.tablet.Active != GHOST_kTabletModeNone) {
       return false;
@@ -596,7 +607,7 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
 using Square = bke::WindowRuntime::MouseSquare;
 using SquarePart = Square::Part;
 
-static constexpr int square_letter_count = 29; /* A-Z, Tab, Esc, Del. */
+static constexpr int square_letter_count = 30; /* Trackpad toggle, A-Z, Tab, Esc, Del. */
 static constexpr int square_cols_visible = 5;
 static constexpr int square_rows_visible = 3;
 
@@ -786,8 +797,6 @@ static void square_send_letter(wmWindow *win, const int index)
  * of a double-tap presses again and stays down (latched). */
 static constexpr uint64_t square_double_tap_window_ms = 350;
 static constexpr uint64_t square_tap_max_ms = 500;
-/* Holding the letters rectangle still this long toggles trackpad mode. */
-static constexpr uint64_t square_trackpad_hold_ms = 500;
 
 static bool square_contact(wmWindow *win,
                            const uint64_t device,
@@ -910,21 +919,22 @@ static bool square_contact(wmWindow *win,
       }
     }
     else if (tap && part == SquarePart::Rect) {
-      if (time - contact.down_time >= square_trackpad_hold_ms) {
-        /* Held still on the rectangle: relative trackpad on/off. A short tap
-         * keeps opening the letters, dragging keeps repositioning; the mode
-         * flips on release, when the hold is known to have been still. */
-        square.trackpad = !square.trackpad;
-        square.letters_open = false;
-      }
-      else {
-        square.letters_open = !square.letters_open;
-      }
+      /* Tap opens/closes the letters, dragging repositions. Holding still
+       * no longer toggles anything (run #25, Shelby's request): the
+       * relative-mode switch is the first cell inside the panel. */
+      square.letters_open = !square.letters_open;
       square.scroll = 0.0f;
     }
     else if (tap && part == SquarePart::Letter && letter >= 0) {
       square.letters_open = false;
-      square_send_letter(win, letter);
+      if (letter == 0) {
+        /* First panel cell: relative trackpad on/off, closing the panel
+         * so the mode is usable immediately, in any editor. */
+        square.trackpad = !square.trackpad;
+      }
+      else {
+        square_send_letter(win, letter - 1);
+      }
     }
   }
   wheel_redraw(win);
@@ -992,6 +1002,45 @@ static int square_letter_icon(const int index)
     return ICON_EVENT_A + index;
   }
   return index == 26 ? ICON_EVENT_TAB : index == 27 ? ICON_EVENT_ESC : ICON_EVENT_DEL;
+}
+
+/** Cursor-arrow glyph with a dotted trail for the panel's trackpad cell,
+ * drawn as shapes in the wheel's style (no text, like the square itself). */
+static void square_draw_trackpad_glyph(const rctf &rect, const uchar color[4])
+{
+  float col[4];
+  rgba_uchar_to_float(col, color);
+  const float cx = BLI_rctf_cent_x(&rect), cy = BLI_rctf_cent_y(&rect);
+  const float u = square_unit();
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  immUniformColor4fv(col);
+  /* Arrow: tip up-left, notch, tail down-right. */
+  const float tip_x = cx - 0.42f * u, tip_y = cy + 0.48f * u;
+  immBegin(GPU_PRIM_TRIS, 6);
+  immVertex2f(pos, tip_x, tip_y);
+  immVertex2f(pos, tip_x + 0.62f * u, tip_y - 0.30f * u);
+  immVertex2f(pos, tip_x + 0.34f * u, tip_y - 0.38f * u);
+  immVertex2f(pos, tip_x, tip_y);
+  immVertex2f(pos, tip_x + 0.34f * u, tip_y - 0.38f * u);
+  immVertex2f(pos, tip_x + 0.16f * u, tip_y - 0.72f * u);
+  immEnd();
+  /* Dotted trail behind the arrow: relative motion, not a fixed point. */
+  const float dot = 0.07f * u;
+  immBegin(GPU_PRIM_TRIS, 3 * 6);
+  for (int i = 0; i < 3; i++) {
+    const float kx = cx + (0.18f + 0.22f * i) * u;
+    const float ky = cy - (0.30f + 0.16f * i) * u;
+    immVertex2f(pos, kx - dot, ky - dot);
+    immVertex2f(pos, kx + dot, ky - dot);
+    immVertex2f(pos, kx + dot, ky + dot);
+    immVertex2f(pos, kx - dot, ky - dot);
+    immVertex2f(pos, kx + dot, ky + dot);
+    immVertex2f(pos, kx - dot, ky + dot);
+  }
+  immEnd();
+  immUnbindProgram();
 }
 
 static void square_draw(wmWindow *win)
@@ -1091,14 +1140,23 @@ static void square_draw(wmWindow *win)
         pressed |= contact.part == SquarePart::Letter && contact.letter == index &&
                    !contact.moved;
       }
-      rgba_uchar_to_float(fill, pressed ? colors.inner_sel : colors.inner);
+      /* Cell 0 is the relative-trackpad switch: selected colors while the
+       * mode is on, like a latched modifier, so its state reads at a
+       * glance when the panel opens. */
+      const bool active = pressed || (index == 0 && square.trackpad);
+      rgba_uchar_to_float(fill, active ? colors.inner_sel : colors.inner);
       square_draw_box(cell, fill, outline, 0.3f * u);
-      wheel_draw_icon(square_letter_icon(index),
-                      BLI_rctf_cent_x(&cell),
-                      BLI_rctf_cent_y(&cell),
-                      1.05f * u,
-                      pressed ? colors.text_sel : colors.text,
-                      pressed);
+      if (index == 0) {
+        square_draw_trackpad_glyph(cell, active ? colors.text_sel : colors.text);
+      }
+      else {
+        wheel_draw_icon(square_letter_icon(index - 1),
+                        BLI_rctf_cent_x(&cell),
+                        BLI_rctf_cent_y(&cell),
+                        1.05f * u,
+                        pressed ? colors.text_sel : colors.text,
+                        pressed);
+      }
     }
     GPU_scissor_test(false);
   }
