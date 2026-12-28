@@ -291,6 +291,23 @@ static void wm_file_read_setup_wm_substitute_old_window(wmWindowManager *oldwm,
   win->runtime->ghostwin = oldwin->runtime->ghostwin;
   win->runtime->gpuctx = oldwin->runtime->gpuctx;
   win->runtime->modifier_wheel = oldwin->runtime->modifier_wheel;
+  /* The mouse square too (Shelby, 28/12/2026): without this copy the new
+   * window born from the file kept mouse_square.enabled=false and the
+   * square vanished after loading a save or a new project, back only on
+   * app restart -- the wheel survived because it was copied, the square
+   * was forgotten. Transient state does not cross the load: no phantom
+   * latched button, trackpad off, unpinned keyboard panel closed; the
+   * pin and the places stay where the user left them. */
+  win->runtime->mouse_square = oldwin->runtime->mouse_square;
+  {
+    auto &square = win->runtime->mouse_square;
+    square.held_buttons = 0;
+    square.latched_buttons = 0;
+    square.last_tap_time[0] = square.last_tap_time[1] = square.last_tap_time[2] = 0;
+    square.contacts.clear();
+    square.letters_open = square.kb_pinned;
+    square.trackpad = false;
+  }
   win->runtime->physical_modifiers = oldwin->runtime->physical_modifiers;
   win->active = oldwin->active;
   if (win->active) {
@@ -823,6 +840,10 @@ static void wm_file_read_post(bContext *C,
       for (wmWindow &win : wm->windows) {
         wm_touch_overlay_positions_apply(&win);
       }
+    }
+    /* Every file read, ordinary or startup: square guaranteed present. */
+    for (wmWindow &win : wm->windows) {
+      wm_touch_overlay_after_file_read(&win);
     }
 
 #if 1
