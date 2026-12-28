@@ -167,7 +167,7 @@ class GHOST_SystemAndroid : public GHOST_System {
    * drag state outlives the latch itself until that finger lifts, so unlatching
    * with the drag finger still down cannot turn it into a fresh press or a
    * gesture. A third finger is ignored until it lifts. */
-  void latchDragCursor(int32_t x, int32_t y);
+  void latchDragCursor(float x, float y);
   /* Relative cursor motion shared by the latched-button drag and trackpad
    * mode: anchorRelative() remembers where the finger landed and where the
    * cursor was, relativeCursorMove() advances the cursor by the finger's
