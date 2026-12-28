@@ -283,7 +283,18 @@ struct WindowRuntime {
    * Shelby's design (26/12/2026): no text, native mouse icons, the rectangle opens a sliding
    * 5x3 alphabetical letter grid that fires with the modifier wheel's latched modifiers. */
   struct MouseSquare {
-    enum class Part { None, Left, Right, Rect, Frame, Letter };
+    enum class Part {
+      None,
+      Scroll,
+      LockLeft,
+      LockRight,
+      Left,
+      Right,
+      Letters,
+      Trackpad,
+      Frame,
+      Letter
+    };
     struct Contact {
       uint64_t device, id;
       Part part;
@@ -292,44 +303,44 @@ struct WindowRuntime {
       float origin[2];
       float scroll0 = 0.0f;
       bool moved = false;
-      /** When the contact landed, for tap/double-tap timing of the mouse buttons. */
+      /** When the contact landed, for tap timing (scroll-bar middle click). */
       uint64_t down_time = 0;
-      /** This contact latched its button (double-tap): lifting it must not release. */
-      bool latch_press = false;
-      /** This contact landed on an already latched button: it sends no press or
-       * release of its own, it only counts toward the double-tap that unlatches. */
-      bool latched_tap = false;
+      /** This contact landed on an already latched click button: it sends no
+       * press or release of its own, the lock button above owns the latch. */
+      bool swallowed = false;
+      /** Scroll bar: last finger y and the not-yet-emitted wheel travel. */
+      float last_y = 0.0f;
+      float wheel_accum = 0.0f;
     };
     bool enabled = false;
     bool letters_open = false;
     /** Relative trackpad mode (Shelby, 27/12/2026): one finger moves the
      * cursor by delta, Winlator-style, instead of the absolute touch base.
-     * Toggled by holding the letters rectangle still; always off when the
-     * app opens and after a startup file is read, so the approved base is
-     * what greets him. GHOST reads it through the touch-trackpad callback. */
+     * Toggled by its own square button under the right click (run #26);
+     * always off when the app opens and after a startup file is read, so
+     * the approved base is what greets him. GHOST reads it through the
+     * touch-trackpad callback. */
     bool trackpad = false;
     /** Frame bottom-left in window pixels, -1 until first placed. */
     float pos[2] = {-1.0f, -1.0f};
-    /** Position before the square was lifted above the phone IME, and where the lift put it.
-     * Restored on IME close only if the user did not drag it while lifted. */
-    float saved_pos[2] = {-1.0f, -1.0f};
-    float lifted_pos[2] = {-1.0f, -1.0f};
-    bool lifted = false;
+    /** Letter panel slide offset. */
     float scroll = 0.0f;
-    /** Bit 0 left, bit 1 right: a press was sent and no release yet. A latched
-     * button stays in here after the finger lifts, which is what keeps it drawn
-     * highlighted like a latched Ctrl/Alt/Shift on the modifier wheel. */
+    /** Scroll-bar line offset, follows the finger so the lines slide and
+     * fade at the ends of the bar (Shelby, 28/12/2026). */
+    float wheel_offset = 0.0f;
+    /** Bit 0 left, bit 1 right, bit 2 middle: a press was sent and no
+     * release yet. A latched button stays in here after the finger lifts,
+     * which is what keeps it drawn highlighted like a latched Ctrl/Alt/Shift
+     * on the modifier wheel. */
     uint32_t held_buttons = 0;
-    /** Subset of #held_buttons latched by double-tap (Shelby, 26/12/2026): one tap
-     * is a normal click, two taps hold the button down so another finger can drag
-     * with it pressed, two taps again let go. Left and right latch independently. */
+    /** Subset of #held_buttons latched (Shelby, 28/12/2026): one tap on the
+     * half-height lock button above a click latches it, one tap again lets
+     * go; the middle button latches with a double-tap on the scroll bar.
+     * Double-tapping the click buttons themselves no longer latches. */
     uint32_t latched_buttons = 0;
-    /** Release time of the last plain tap per button (0 left, 1 right), the first
-     * half of a possible double-tap. Zero when there is no tap to pair with. */
-    uint64_t last_tap_time[2] = {0, 0};
-    /** Release time of the first swallowed tap on a latched button, waiting for
-     * the second tap that unlatches. Zero when not waiting. */
-    uint64_t unlatch_tap_time[2] = {0, 0};
+    /** Release time of the last plain tap per button (0 left, 1 right,
+     * 2 middle); only the middle button pairs taps into a latch now. */
+    uint64_t last_tap_time[3] = {0, 0, 0};
     Vector<Contact> contacts;
   } mouse_square;
 
