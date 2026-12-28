@@ -293,7 +293,10 @@ struct WindowRuntime {
       Letters,
       Trackpad,
       Frame,
-      Letter
+      Letter,
+      LockMiddle,
+      Pin,
+      PanelBar
     };
     struct Contact {
       uint64_t device, id;
@@ -311,9 +314,25 @@ struct WindowRuntime {
       /** Scroll bar: last finger y and the not-yet-emitted wheel travel. */
       float last_y = 0.0f;
       float wheel_accum = 0.0f;
+      /** Keyboard panel position when this contact landed (panel drag). */
+      float kb_origin[2] = {0.0f, 0.0f};
+      /** Next key-repeat time while a keyboard-panel key is held. */
+      uint64_t next_repeat = 0;
     };
     bool enabled = false;
+    /** 100% keyboard panel open (replaces the old letter grid). */
     bool letters_open = false;
+    /** Pin (Shelby, 28/12/2026): pinned = panel always visible, command
+     * after command; unpinned = closes on key use. Saves with use: the
+     * last state is remembered between app openings (small file in the
+     * user config folder) and survives loading a .blend / new project. */
+    bool kb_pinned = false;
+    bool kb_pin_loaded = false;
+    /** Panel bottom-left in window pixels, -1 until first placed. Not
+     * saved: reopening returns it to its initial place. */
+    float kb_pos[2] = {-1.0f, -1.0f};
+    bool kb_caps = false;
+    bool kb_numlock = true;
     /** Relative trackpad mode (Shelby, 27/12/2026): one finger moves the
      * cursor by delta, Winlator-style, instead of the absolute touch base.
      * Toggled by its own square button under the right click (run #26);
@@ -335,11 +354,11 @@ struct WindowRuntime {
     uint32_t held_buttons = 0;
     /** Subset of #held_buttons latched (Shelby, 28/12/2026): one tap on the
      * half-height lock button above a click latches it, one tap again lets
-     * go; the middle button latches with a double-tap on the scroll bar.
-     * Double-tapping the click buttons themselves no longer latches. */
+     * go; the middle button latches from its own lock strip on the right
+     * side of the square (Shelby, 28/12/2026). Double-tapping the scroll
+     * bar or the click buttons no longer latches anything. */
     uint32_t latched_buttons = 0;
-    /** Release time of the last plain tap per button (0 left, 1 right,
-     * 2 middle); only the middle button pairs taps into a latch now. */
+    /** Kept for state cleanup on file load; no tap pairing remains. */
     uint64_t last_tap_time[3] = {0, 0, 0};
     Vector<Contact> contacts;
   } mouse_square;
