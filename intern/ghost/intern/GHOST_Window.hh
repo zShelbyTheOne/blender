@@ -259,6 +259,16 @@ class GHOST_Window : public GHOST_IWindow {
     return touch_trackpad_ && touch_trackpad_(user_data_);
   }
 
+  void setTouchDirectCallback(TouchCaptureFn callback) override
+  {
+    touch_direct_ = callback;
+  }
+
+  bool isTouchDirectRegion(int32_t x, int32_t y) const override
+  {
+    return touch_direct_ && touch_direct_(user_data_, x, y);
+  }
+
   /** \copydoc #GHOST_IWindow::getNativePixelSize */
   float getNativePixelSize() override
   {
@@ -371,6 +381,7 @@ class GHOST_Window : public GHOST_IWindow {
   TouchCaptureFn touch_capture_ = nullptr;
   TouchLatchFn touch_latch_ = nullptr;
   TouchLatchFn touch_trackpad_ = nullptr;
+  TouchCaptureFn touch_direct_ = nullptr;
 
   /** The current visibility of the cursor */
   bool cursor_visible_;
