@@ -8,6 +8,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
 #ifdef __ANDROID__
 #  include <android/log.h>
@@ -24,10 +27,12 @@
 #include "DNA_userdef_types.h"
 #include "DNA_windowmanager_types.h"
 
+#include "BKE_appdir.hh"
 #include "BKE_context.hh"
 #include "BKE_screen.hh"
 #include "BKE_wm_runtime.hh"
 
+#include "BLF_api.hh"
 #include "GHOST_ISystem.hh"
 #include "GPU_immediate.hh"
 #include "GHOST_IWindow.hh"
@@ -49,6 +54,7 @@ namespace blender {
 
 using Wheel = bke::WindowRuntime::ModifierWheel;
 using Button = Wheel::Button;
+using Square = bke::WindowRuntime::MouseSquare;
 
 /* Mouse square, defined below with the drawing code. */
 static bool square_contact(wmWindow *win,
@@ -74,6 +80,65 @@ static void wheel_redraw(wmWindow *win)
   }
 }
 
+/** The device safe area in window pixels: overlays clamp inside the
+ * real usable screen of the phone (Shelby, 28/12/2026), not just the
+ * native window size. Falls back to the whole window when the platform
+ * reports no safe area. */
+static rcti overlay_safe_rect(wmWindow *win)
+{
+  rcti rect;
+  WM_window_safe_area_calc(win, &rect);
+  const int2 size = WM_window_native_pixel_size(win);
+  if (rect.xmax <= rect.xmin || rect.ymax <= rect.ymin) {
+    rect = {0, size[0], 0, size[1]};
+  }
+  rect.xmin = std::clamp(rect.xmin, 0, size[0]);
+  rect.xmax = std::clamp(rect.xmax, rect.xmin, size[0]);
+  rect.ymin = std::clamp(rect.ymin, 0, size[1]);
+  rect.ymax = std::clamp(rect.ymax, rect.ymin, size[1]);
+  return rect;
+}
+
+/** Keyboard-panel pin persistence: "saves with use" (Shelby, 28/12/2026).
+ * One byte in the user config folder; the panel position is never saved. */
+static std::string kb_pin_path()
+{
+  const std::optional<std::string> dir = BKE_appdir_folder_id_create(BLENDER_USER_CONFIG,
+                                                                     nullptr);
+  return dir ? *dir + "/touch_keyboard_pin.txt" : std::string();
+}
+
+static void kb_pin_load(wmWindow *win)
+{
+  Square &square = win->runtime->mouse_square;
+  if (square.kb_pin_loaded) {
+    return;
+  }
+  square.kb_pin_loaded = true;
+  const std::string path = kb_pin_path();
+  if (!path.empty()) {
+    if (FILE *file = std::fopen(path.c_str(), "rb")) {
+      const int ch = std::fgetc(file);
+      std::fclose(file);
+      square.kb_pinned = ch == '1';
+    }
+  }
+  if (square.kb_pinned) {
+    square.letters_open = true;
+  }
+}
+
+static void kb_pin_save(const Square &square)
+{
+  const std::string path = kb_pin_path();
+  if (!path.empty()) {
+    if (FILE *file = std::fopen(path.c_str(), "wb")) {
+      std::fputc(square.kb_pinned ? '1' : '0', file);
+      std::fclose(file);
+    }
+  }
+}
+
 static float wheel_radius(const Wheel &wheel)
 {
   return (wheel.collapsed ? 1.25f : 3.15f) * UI_UNIT_X * wheel_scale;
@@ -82,15 +147,19 @@ static float wheel_radius(const Wheel &wheel)
 static void wheel_clamp(wmWindow *win)
 {
   Wheel &wheel = win->runtime->modifier_wheel;
-  const int2 size = WM_window_native_pixel_size(win);
+  const rcti safe = overlay_safe_rect(win);
   const float radius = wheel_radius(wheel);
   if (wheel.center[0] < 0.0f) {
-    wheel.center[0] = wheel.center[1] = radius + UI_UNIT_X;
+    wheel.center[0] = safe.xmin + radius + UI_UNIT_X;
+    wheel.center[1] = safe.ymin + radius + UI_UNIT_X;
   }
-  for (int i = 0; i < 2; i++) {
-    const float margin = std::min(radius + 0.25f * UI_UNIT_X, size[i] * 0.5f);
-    wheel.center[i] = std::clamp(wheel.center[i], margin, size[i] - margin);
-  }
+  const float margin = radius + 0.25f * UI_UNIT_X;
+  wheel.center[0] = std::clamp(wheel.center[0],
+                               safe.xmin + std::min(margin, BLI_rcti_size_x(&safe) * 0.5f),
+                               safe.xmax - std::min(margin, BLI_rcti_size_x(&safe) * 0.5f));
+  wheel.center[1] = std::clamp(wheel.center[1],
+                               safe.ymin + std::min(margin, BLI_rcti_size_y(&safe) * 0.5f),
+                               safe.ymax - std::min(margin, BLI_rcti_size_y(&safe) * 0.5f));
 }
 
 /** Angle in degrees, counter-clockwise from the right, and distance from the center in units. */
@@ -274,6 +343,7 @@ void wm_modifier_wheel_init(wmWindow *win)
    * only place that turns the mouse square on and it would stay invisible
    * for the whole session (run #19 report: gone since app opening). */
   win->runtime->mouse_square.enabled = true;
+  kb_pin_load(win);
 #endif
   if (!wheel.initialized) {
 #ifdef __ANDROID__
@@ -439,7 +509,7 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
   square.latched_buttons = 0;
   square.last_tap_time[0] = square.last_tap_time[1] = square.last_tap_time[2] = 0;
   square.contacts.clear();
-  square.letters_open = false;
+  square.letters_open = square.kb_pinned;
   square.trackpad = false;
   wheel.hover = Button::None;
   wheel.pointer_buttons = 0;
@@ -670,12 +740,8 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
  * size is untouched from the approved square; the frame grows around it.
  * \{ */
 
-using Square = bke::WindowRuntime::MouseSquare;
 using SquarePart = Square::Part;
 
-static constexpr int square_letter_count = 29; /* A-Z, Tab, Esc, Del. */
-static constexpr int square_cols_visible = 5;
-static constexpr int square_rows_visible = 3;
 
 static float square_unit()
 {
@@ -685,43 +751,49 @@ static float square_unit()
 static float2 square_frame_size()
 {
   const float u = square_unit();
-  /* Scroll bar + gap + the two approved 2.2u-wide click columns, and
+  /* Scroll slider + gap + the two approved 2.2u-wide click columns +
+   * gap + the middle-lock strip on the right (Shelby, 28/12/2026), and
    * bottom squares + clicks + half-height locks stacked with gaps. */
-  return {6.8f * u, 6.425f * u};
+  return {8.2f * u, 6.425f * u};
 }
 
 static void square_clamp(wmWindow *win)
 {
   Square &square = win->runtime->mouse_square;
-  const int2 size = WM_window_native_pixel_size(win);
+  const rcti safe = overlay_safe_rect(win);
   const float2 frame = square_frame_size();
-  /* Born bottom-right with a margin, and reborn there whenever the frame is
-   * not really on screen: non-finite, or less than half of it inside the
-   * window. The first placement uses the size reported at first draw, which
-   * may not be the final size while the phone is still rotating/resizing;
-   * plain clamping cannot recover a position that was never visible. Runs
-   * on every draw (via square_layout), so it self-heals. Dragging to an
-   * edge keeps the frame fully inside and never triggers this. */
+  /* Born bottom-right with a margin inside the device safe area, and
+   * reborn there whenever the frame is not really on screen: non-finite,
+   * or less than half of it inside the safe area. Runs on every draw
+   * (via square_layout), so it self-heals after rotation/resize. The
+   * final clamp keeps the whole set inside the safe area with a small
+   * margin, following the real screen size of the device. */
+  const float margin = 0.15f * square_unit();
   const bool placed = !(square.pos[0] == -1.0f && square.pos[1] == -1.0f) &&
                       std::isfinite(square.pos[0]) && std::isfinite(square.pos[1]) &&
-                      square.pos[0] + frame.x * 0.5f > 0.0f &&
-                      square.pos[0] + frame.x * 0.5f < float(size[0]) &&
-                      square.pos[1] + frame.y * 0.5f > 0.0f &&
-                      square.pos[1] + frame.y * 0.5f < float(size[1]);
+                      square.pos[0] + frame.x * 0.5f > safe.xmin &&
+                      square.pos[0] + frame.x * 0.5f < safe.xmax &&
+                      square.pos[1] + frame.y * 0.5f > safe.ymin &&
+                      square.pos[1] + frame.y * 0.5f < safe.ymax;
   if (!placed) {
-    square.pos[0] = std::max(0.0f, size[0] - frame.x - square_unit());
-    square.pos[1] = square_unit();
+    square.pos[0] = std::max(float(safe.xmin), safe.xmax - frame.x - square_unit());
+    square.pos[1] = safe.ymin + square_unit();
   }
   /* No IME lift: the square stays exactly where the user left it, like the
    * modifier wheel. The phone keyboard may cover it while the text bar is
    * open; it never jumps and needs no restore. */
-  square.pos[0] = std::clamp(square.pos[0], 0.0f, std::max(0.0f, size[0] - frame.x));
-  square.pos[1] = std::clamp(square.pos[1], 0.0f, std::max(0.0f, size[1] - frame.y));
+  square.pos[0] = std::clamp(square.pos[0],
+                             safe.xmin + margin,
+                             std::max(safe.xmin + margin, safe.xmax - frame.x - margin));
+  square.pos[1] = std::clamp(square.pos[1],
+                             safe.ymin + margin,
+                             std::max(safe.ymin + margin, safe.ymax - frame.y - margin));
 }
 
 struct SquareLayout {
-  rctf frame, scroll_bar, lock_left, lock_right, left, right, letters, trackpad_btn, panel;
-  float cell, gap, pad;
+  rctf frame, scroll_bar, lock_left, lock_right, left, right, letters, trackpad_btn;
+  rctf lock_middle, panel, panel_bar, pin_btn;
+  float gap, pad, key_unit;
 };
 
 static SquareLayout square_layout(wmWindow *win)
@@ -753,19 +825,51 @@ static SquareLayout square_layout(wmWindow *win)
                          col_x + 2.0f * btn_w + gap,
                          bottom_y,
                          bottom_y + btn_h};
-  /* Letter panel glued above the square, right edges aligned; below if no room. */
-  layout.cell = 1.5f * u;
-  const float panel_w = square_cols_visible * layout.cell +
-                        (square_cols_visible - 1) * 0.18f * u + 2.0f * pad;
-  const float panel_h = square_rows_visible * layout.cell + (square_rows_visible - 1) * 0.18f * u + 2.0f * pad;
-  const int2 win_size = WM_window_native_pixel_size(win);
-  float panel_x = layout.frame.xmax - panel_w;
-  panel_x = std::clamp(panel_x, 0.0f, std::max(0.0f, win_size[0] - panel_w));
-  float panel_y = layout.frame.ymax + gap;
-  if (panel_y + panel_h > win_size[1]) {
-    panel_y = std::max(0.0f, layout.frame.ymin - gap - panel_h);
+  /* Middle-lock strip on the right, full height like the scroll slider:
+   * only the lock, no middle click of its own (Shelby, 28/12/2026). */
+  layout.lock_middle = {x + size.x - pad - 1.1f * u,
+                        x + size.x - pad,
+                        y + pad,
+                        y + size.y - pad};
+  /* 100% keyboard panel: its own movable window, not glued to the square.
+   * Key unit fits the safe width (22.8 units of keys) and height, capped
+   * so keys stay as large as the compact format allows on the phone. */
+  const rcti safe = overlay_safe_rect(win);
+  const float safe_w = float(BLI_rcti_size_x(&safe));
+  const float safe_h = float(BLI_rcti_size_y(&safe));
+  layout.key_unit = std::clamp(std::min(safe_w * 0.97f / 23.3f, safe_h * 0.92f / 7.6f),
+                               0.42f * u,
+                               0.8f * u);
+  const float ku = layout.key_unit;
+  const float panel_w = 22.8f * ku + 0.5f * ku;
+  const float panel_h = 7.75f * ku;
+  Square &square_mut = win->runtime->mouse_square;
+  if (square_mut.kb_pos[0] < 0.0f || !std::isfinite(square_mut.kb_pos[0]) ||
+      !std::isfinite(square_mut.kb_pos[1]))
+  {
+    /* Initial place: centered, near the bottom, inside the safe area. */
+    square_mut.kb_pos[0] = safe.xmin + (safe_w - panel_w) * 0.5f;
+    square_mut.kb_pos[1] = safe.ymin + u;
   }
-  layout.panel = {panel_x, panel_x + panel_w, panel_y, panel_y + panel_h};
+  square_mut.kb_pos[0] = std::clamp(square_mut.kb_pos[0],
+                                    float(safe.xmin),
+                                    std::max(float(safe.xmin), safe.xmax - panel_w));
+  square_mut.kb_pos[1] = std::clamp(square_mut.kb_pos[1],
+                                    float(safe.ymin),
+                                    std::max(float(safe.ymin), safe.ymax - panel_h));
+  layout.panel = {square_mut.kb_pos[0],
+                  square_mut.kb_pos[0] + panel_w,
+                  square_mut.kb_pos[1],
+                  square_mut.kb_pos[1] + panel_h};
+  /* Extra top strip, the height of the pin button, holding the pin. */
+  layout.panel_bar = {layout.panel.xmin,
+                      layout.panel.xmax,
+                      layout.panel.ymax - 1.25f * ku,
+                      layout.panel.ymax};
+  layout.pin_btn = {layout.panel.xmax - 1.25f * ku,
+                    layout.panel.xmax - 0.25f * ku,
+                    layout.panel.ymax - 1.25f * ku,
+                    layout.panel.ymax - 0.25f * ku};
   return layout;
 }
 
@@ -774,36 +878,118 @@ static bool square_rect_contains(const rctf &rect, const int xy[2])
   return xy[0] >= rect.xmin && xy[0] <= rect.xmax && xy[1] >= rect.ymin && xy[1] <= rect.ymax;
 }
 
-static float square_scroll_max(const SquareLayout &layout)
+/** One key of the compact 100% keyboard panel (Shelby, 28/12/2026):
+ * physical-keyboard format in a smaller window -- main block, navigation
+ * block and right numpad -- without Ctrl/Alt/Shift, which already live
+ * on the modifier wheel; combine by latching there and tapping here.
+ * Coordinates are key units from the panel's key area top-left, rows
+ * counting down. `kind`: 0 normal, 1 Caps toggle, 2 NumLock toggle,
+ * 10+d numpad digit d (navigation meaning when NumLock is off). */
+struct KbKey {
+  float x, row, w, h;
+  wmEventType type;
+  const char *label;
+  int kind;
+};
+
+/* Block offsets: main 15 units, gap, navigation 3, gap, numpad 4. */
+static constexpr float kb_nav_x = 15.4f;
+static constexpr float kb_pad_x = 18.8f;
+
+static const KbKey kb_keys[] = {
+    /* Function row. */
+    {0, 0, 1, 1, EVT_ESCKEY, "Esc", 0},
+    {1, 0, 1, 1, EVT_F1KEY, "F1", 0}, {2, 0, 1, 1, EVT_F2KEY, "F2", 0},
+    {3, 0, 1, 1, EVT_F3KEY, "F3", 0}, {4, 0, 1, 1, EVT_F4KEY, "F4", 0},
+    {5, 0, 1, 1, EVT_F5KEY, "F5", 0}, {6, 0, 1, 1, EVT_F6KEY, "F6", 0},
+    {7, 0, 1, 1, EVT_F7KEY, "F7", 0}, {8, 0, 1, 1, EVT_F8KEY, "F8", 0},
+    {9, 0, 1, 1, EVT_F9KEY, "F9", 0}, {10, 0, 1, 1, EVT_F10KEY, "F10", 0},
+    {11, 0, 1, 1, EVT_F11KEY, "F11", 0}, {12, 0, 1, 1, EVT_F12KEY, "F12", 0},
+    {kb_nav_x + 2, 0, 1, 1, EVT_PAUSEKEY, "Pau", 0},
+    /* Number row. */
+    {0, 1, 1, 1, EVT_ACCENTGRAVEKEY, "`", 0},
+    {1, 1, 1, 1, EVT_ONEKEY, "1", 0}, {2, 1, 1, 1, EVT_TWOKEY, "2", 0},
+    {3, 1, 1, 1, EVT_THREEKEY, "3", 0}, {4, 1, 1, 1, EVT_FOURKEY, "4", 0},
+    {5, 1, 1, 1, EVT_FIVEKEY, "5", 0}, {6, 1, 1, 1, EVT_SIXKEY, "6", 0},
+    {7, 1, 1, 1, EVT_SEVENKEY, "7", 0}, {8, 1, 1, 1, EVT_EIGHTKEY, "8", 0},
+    {9, 1, 1, 1, EVT_NINEKEY, "9", 0}, {10, 1, 1, 1, EVT_ZEROKEY, "0", 0},
+    {11, 1, 1, 1, EVT_MINUSKEY, "-", 0}, {12, 1, 1, 1, EVT_EQUALKEY, "=", 0},
+    {13, 1, 2, 1, EVT_BACKSPACEKEY, "Bksp", 0},
+    {kb_nav_x, 1, 1, 1, EVT_INSERTKEY, "Ins", 0},
+    {kb_nav_x + 1, 1, 1, 1, EVT_HOMEKEY, "Home", 0},
+    {kb_nav_x + 2, 1, 1, 1, EVT_PAGEUPKEY, "PgUp", 0},
+    {kb_pad_x, 1, 1, 1, EVT_UNKNOWNKEY, "Num", 2},
+    {kb_pad_x + 1, 1, 1, 1, EVT_PADSLASHKEY, "/", 0},
+    {kb_pad_x + 2, 1, 1, 1, EVT_PADASTERKEY, "*", 0},
+    {kb_pad_x + 3, 1, 1, 1, EVT_PADMINUS, "-", 0},
+    /* QWERTY row. */
+    {0, 2, 1.5f, 1, EVT_TABKEY, "Tab", 0},
+    {1.5f, 2, 1, 1, EVT_QKEY, "Q", 0}, {2.5f, 2, 1, 1, EVT_WKEY, "W", 0},
+    {3.5f, 2, 1, 1, EVT_EKEY, "E", 0}, {4.5f, 2, 1, 1, EVT_RKEY, "R", 0},
+    {5.5f, 2, 1, 1, EVT_TKEY, "T", 0}, {6.5f, 2, 1, 1, EVT_YKEY, "Y", 0},
+    {7.5f, 2, 1, 1, EVT_UKEY, "U", 0}, {8.5f, 2, 1, 1, EVT_IKEY, "I", 0},
+    {9.5f, 2, 1, 1, EVT_OKEY, "O", 0}, {10.5f, 2, 1, 1, EVT_PKEY, "P", 0},
+    {11.5f, 2, 1, 1, EVT_LEFTBRACKETKEY, "[", 0},
+    {12.5f, 2, 1, 1, EVT_RIGHTBRACKETKEY, "]", 0},
+    {13.5f, 2, 1.5f, 1, EVT_BACKSLASHKEY, "\\", 0},
+    {kb_nav_x, 2, 1, 1, EVT_DELKEY, "Del", 0},
+    {kb_nav_x + 1, 2, 1, 1, EVT_ENDKEY, "End", 0},
+    {kb_nav_x + 2, 2, 1, 1, EVT_PAGEDOWNKEY, "PgDn", 0},
+    {kb_pad_x, 2, 1, 1, EVT_PAD7, "7", 17}, {kb_pad_x + 1, 2, 1, 1, EVT_PAD8, "8", 18},
+    {kb_pad_x + 2, 2, 1, 1, EVT_PAD9, "9", 19},
+    {kb_pad_x + 3, 2, 1, 2, EVT_PADPLUSKEY, "+", 0},
+    /* Home row. */
+    {0, 3, 1.75f, 1, EVT_CAPSLOCKKEY, "Caps", 1},
+    {1.75f, 3, 1, 1, EVT_AKEY, "A", 0}, {2.75f, 3, 1, 1, EVT_SKEY, "S", 0},
+    {3.75f, 3, 1, 1, EVT_DKEY, "D", 0}, {4.75f, 3, 1, 1, EVT_FKEY, "F", 0},
+    {5.75f, 3, 1, 1, EVT_GKEY, "G", 0}, {6.75f, 3, 1, 1, EVT_HKEY, "H", 0},
+    {7.75f, 3, 1, 1, EVT_JKEY, "J", 0}, {8.75f, 3, 1, 1, EVT_KKEY, "K", 0},
+    {9.75f, 3, 1, 1, EVT_LKEY, "L", 0},
+    {10.75f, 3, 1, 1, EVT_SEMICOLONKEY, ";", 0},
+    {11.75f, 3, 1, 1, EVT_QUOTEKEY, "'", 0},
+    {12.75f, 3, 2.25f, 1, EVT_RETKEY, "Enter", 0},
+    {kb_pad_x, 3, 1, 1, EVT_PAD4, "4", 14}, {kb_pad_x + 1, 3, 1, 1, EVT_PAD5, "5", 15},
+    {kb_pad_x + 2, 3, 1, 1, EVT_PAD6, "6", 16},
+    /* Bottom letter row: no Shift (wheel), keys keep physical places. */
+    {2.25f, 4, 1, 1, EVT_ZKEY, "Z", 0}, {3.25f, 4, 1, 1, EVT_XKEY, "X", 0},
+    {4.25f, 4, 1, 1, EVT_CKEY, "C", 0}, {5.25f, 4, 1, 1, EVT_VKEY, "V", 0},
+    {6.25f, 4, 1, 1, EVT_BKEY, "B", 0}, {7.25f, 4, 1, 1, EVT_NKEY, "N", 0},
+    {8.25f, 4, 1, 1, EVT_MKEY, "M", 0}, {9.25f, 4, 1, 1, EVT_COMMAKEY, ",", 0},
+    {10.25f, 4, 1, 1, EVT_PERIODKEY, ".", 0}, {11.25f, 4, 1, 1, EVT_SLASHKEY, "/", 0},
+    {kb_nav_x + 1, 4, 1, 1, EVT_UPARROWKEY, "^", 0},
+    {kb_pad_x, 4, 1, 1, EVT_PAD1, "1", 11}, {kb_pad_x + 1, 4, 1, 1, EVT_PAD2, "2", 12},
+    {kb_pad_x + 2, 4, 1, 1, EVT_PAD3, "3", 13},
+    {kb_pad_x + 3, 4, 1, 2, EVT_PADENTER, "Ent", 0},
+    /* Space row: wide space where the removed modifiers would sit. */
+    {3, 5, 9, 1, EVT_SPACEKEY, "Space", 0},
+    {kb_nav_x, 5, 1, 1, EVT_LEFTARROWKEY, "<", 0},
+    {kb_nav_x + 1, 5, 1, 1, EVT_DOWNARROWKEY, "v", 0},
+    {kb_nav_x + 2, 5, 1, 1, EVT_RIGHTARROWKEY, ">", 0},
+    {kb_pad_x, 5, 2, 1, EVT_PAD0, "0", 10},
+    {kb_pad_x + 2, 5, 1, 1, EVT_PADPERIOD, ".", 20},
+};
+static constexpr int kb_key_count = int(sizeof(kb_keys) / sizeof(kb_keys[0]));
+
+static rctf kb_key_rect(const SquareLayout &layout, const KbKey &key)
 {
-  const int rows = (square_letter_count + square_cols_visible - 1) / square_cols_visible;
-  const float step = layout.cell + 0.18f * square_unit();
-  const float total = rows * step - 0.18f * square_unit();
-  const float visible = square_rows_visible * step - 0.18f * square_unit();
-  return std::max(0.0f, total - visible);
+  const float ku = layout.key_unit;
+  const float gap = 0.1f * ku;
+  const float x0 = layout.panel.xmin + 0.25f * ku + key.x * ku;
+  const float y_top = layout.panel.ymax - 1.5f * ku - key.row * ku;
+  return {x0 + gap * 0.5f,
+          x0 + key.w * ku - gap * 0.5f,
+          y_top - key.h * ku + gap * 0.5f,
+          y_top - gap * 0.5f};
 }
 
-/** Letter index at a point in the open panel, or -1. Row-major alphabetical:
- * ABCDE / FGHIJ / ..., sliding vertically. */
-static int square_letter_at(wmWindow *win, const SquareLayout &layout, const int xy[2])
+static int kb_key_at(const SquareLayout &layout, const int xy[2])
 {
-  const Square &square = win->runtime->mouse_square;
-  if (!square_rect_contains(layout.panel, xy)) {
-    return -1;
+  for (int i = 0; i < kb_key_count; i++) {
+    if (square_rect_contains(kb_key_rect(layout, kb_keys[i]), xy)) {
+      return i;
+    }
   }
-  const float step = layout.cell + 0.18f * square_unit();
-  const float local_x = xy[0] - (layout.panel.xmin + layout.pad);
-  const float local_y = layout.panel.ymax - layout.pad - xy[1] + square.scroll;
-  const int col = int(local_x / step);
-  const int row = int(local_y / step);
-  if (col < 0 || col >= square_cols_visible || row < 0) {
-    return -1;
-  }
-  if (local_x - col * step > layout.cell || local_y - row * step > layout.cell) {
-    return -1;
-  }
-  const int index = row * square_cols_visible + col;
-  return index < square_letter_count ? index : -1;
+  return -1;
 }
 
 static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
@@ -815,11 +1001,20 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
   }
   const SquareLayout layout = square_layout(win);
   if (square.letters_open && square_rect_contains(layout.panel, xy)) {
-    *r_letter = square_letter_at(win, layout, xy);
+    if (square_rect_contains(layout.pin_btn, xy)) {
+      return SquarePart::Pin;
+    }
+    if (square_rect_contains(layout.panel_bar, xy)) {
+      return SquarePart::PanelBar;
+    }
+    *r_letter = kb_key_at(layout, xy);
     return SquarePart::Letter;
   }
   if (square_rect_contains(layout.scroll_bar, xy)) {
     return SquarePart::Scroll;
+  }
+  if (square_rect_contains(layout.lock_middle, xy)) {
+    return SquarePart::LockMiddle;
   }
   if (square_rect_contains(layout.lock_left, xy)) {
     return SquarePart::LockLeft;
@@ -871,39 +1066,44 @@ static void square_send_wheel(wmWindow *win, const bool up)
   WM_event_add(win, &event);
 }
 
-static void square_send_letter(wmWindow *win, const int index)
+/** Send one keyboard-panel key press/release. Copying the event state
+ * carries the cursor position and the modifier wheel's latched
+ * Ctrl/Alt/Shift into the key event, in any editor. */
+static void square_send_key(wmWindow *win, const int index, const bool press)
 {
-  wmEventType type;
-  if (index < 26) {
-    type = wmEventType(EVT_AKEY + index);
+  const Square &square = win->runtime->mouse_square;
+  const KbKey &key = kb_keys[index];
+  wmEventType type = key.type;
+  if (key.kind >= 10 && !square.kb_numlock) {
+    /* NumLock off: numpad digits take their navigation meaning. */
+    static const wmEventType nav[11] = {EVT_INSERTKEY, EVT_ENDKEY, EVT_DOWNARROWKEY,
+                                        EVT_PAGEDOWNKEY, EVT_LEFTARROWKEY, EVT_UNKNOWNKEY,
+                                        EVT_RIGHTARROWKEY, EVT_HOMEKEY, EVT_UPARROWKEY,
+                                        EVT_PAGEUPKEY, EVT_DELKEY};
+    type = nav[key.kind - 10];
   }
-  else if (index == 26) {
-    type = EVT_TABKEY;
+  if (type == EVT_UNKNOWNKEY) {
+    return;
   }
-  else if (index == 27) {
-    type = EVT_ESCKEY;
-  }
-  else {
-    type = EVT_DELKEY;
-  }
-  /* Copying the event state carries the cursor position and the modifier
-   * wheel's latched Ctrl/Alt/Shift into the key event. */
   wmEvent event = *win->runtime->eventstate;
   event.type = type;
   event.flag = eWM_EventFlag(0);
   event.utf8_buf[0] = '\0';
-  event.val = KM_PRESS;
-  WM_event_add(win, &event);
-  event.val = KM_RELEASE;
+  if (press && key.label[0] != '\0' && key.label[1] == '\0') {
+    event.utf8_buf[0] = key.label[0];
+  }
+  event.val = press ? KM_PRESS : KM_RELEASE;
   WM_event_add(win, &event);
 }
 
-/* Tap timing: a tap itself may last at most this long, and the scroll
- * bar's middle-button latch pairs two taps landing within the window.
- * The click buttons no longer latch by double-tap (Shelby, 28/12/2026):
- * the half-height lock buttons above them own the latch, one tap each. */
-static constexpr uint64_t square_double_tap_window_ms = 350;
+/* Tap timing: a tap itself may last at most this long. No double-tap
+ * latch remains anywhere (Shelby, 28/12/2026): the half-height locks
+ * own left/right, the right strip owns the middle, one tap each.
+ * Key repeat while held, physical-keyboard style: first repeat after
+ * the delay, then at the rate, until release. */
 static constexpr uint64_t square_tap_max_ms = 500;
+static constexpr uint64_t kb_repeat_delay_ms = 400;
+static constexpr uint64_t kb_repeat_rate_ms = 50;
 
 static bool square_contact(wmWindow *win,
                            const uint64_t device,
@@ -941,7 +1141,49 @@ static bool square_contact(wmWindow *win,
     contact.scroll0 = square.scroll;
     contact.down_time = time;
     contact.last_y = float(xy[1]);
-    if (ELEM(part, SquarePart::LockLeft, SquarePart::LockRight)) {
+    contact.kb_origin[0] = square.kb_pos[0];
+    contact.kb_origin[1] = square.kb_pos[1];
+    if (part == SquarePart::LockMiddle) {
+      /* Right strip: only the middle lock, no click of its own. One tap
+       * latches the middle button (highlighted, another finger orbits
+       * relative to the cursor), one tap again lets go. */
+      const uint32_t bit = 4u;
+      if (square.latched_buttons & bit) {
+        square.latched_buttons &= ~bit;
+        square.held_buttons &= ~bit;
+        square_send_mouse(win, SquarePart::Scroll, false);
+      }
+      else if (!(square.held_buttons & bit)) {
+        square.held_buttons |= bit;
+        square.latched_buttons |= bit;
+        square_send_mouse(win, SquarePart::Scroll, true);
+      }
+    }
+    else if (part == SquarePart::Pin) {
+      /* Pin saves with use: remembered between openings, and loading a
+       * file never resets it. Pinning shows the panel at once. */
+      square.kb_pinned = !square.kb_pinned;
+      if (square.kb_pinned) {
+        square.letters_open = true;
+      }
+      kb_pin_save(square);
+    }
+    else if (part == SquarePart::Letter && letter >= 0) {
+      /* Physical key: press on contact, release on lift, repeat while
+       * held (draw loop). Caps/NumLock toggle on contact. */
+      const KbKey &key = kb_keys[letter];
+      if (key.kind == 1) {
+        square.kb_caps = !square.kb_caps;
+      }
+      else if (key.kind == 2) {
+        square.kb_numlock = !square.kb_numlock;
+      }
+      if (key.kind != 2) {
+        square_send_key(win, letter, true);
+      }
+      contact.next_repeat = time + kb_repeat_delay_ms;
+    }
+    else if (ELEM(part, SquarePart::LockLeft, SquarePart::LockRight)) {
       /* Lock buttons toggle on contact, like the wheel's modifiers: one
        * tap latches the click below it pressed (highlighted, another
        * finger drags with it held), one tap again lets go. */
@@ -991,10 +1233,13 @@ static bool square_contact(wmWindow *win,
       square.pos[1] = contact.origin[1] + dy;
       square_clamp(win);
     }
-    else if (contact.part == SquarePart::Letter) {
-      const SquareLayout layout = square_layout(win);
-      /* Dragging up (dy > 0) pulls the rows up, revealing the ones below. */
-      square.scroll = std::clamp(contact.scroll0 + dy, 0.0f, square_scroll_max(layout));
+    else if (contact.part == SquarePart::PanelBar) {
+      /* Dragging the top strip moves the whole keyboard panel, like the
+       * mouse square and the wheel; layout clamps it inside the safe
+       * area of the device screen. */
+      square.kb_pos[0] = contact.kb_origin[0] + dx;
+      square.kb_pos[1] = contact.kb_origin[1] + dy;
+      square_layout(win);
     }
     else if (contact.part == SquarePart::Scroll) {
       /* Wheel drag: the lines follow the finger and a notch fires per
@@ -1032,46 +1277,32 @@ static bool square_contact(wmWindow *win,
       }
     }
     else if (part == SquarePart::Scroll && short_tap) {
-      /* Tap = middle click at the cursor; a second tap inside the window
-       * latches the middle button instead, so another finger orbits the
-       * view relative to the cursor. Two taps again let go. The first
-       * tap of a pair still clicks, never delayed. */
-      const uint32_t bit = 4u;
-      const bool paired = square.last_tap_time[2] != 0 &&
-                          time - square.last_tap_time[2] <= square_double_tap_window_ms;
-      if (square.latched_buttons & bit) {
-        if (paired) {
-          square.last_tap_time[2] = 0;
-          square.latched_buttons &= ~bit;
-          square.held_buttons &= ~bit;
-          square_send_mouse(win, SquarePart::Scroll, false);
-        }
-        else {
-          square.last_tap_time[2] = time;
-        }
-      }
-      else if (paired) {
-        square.last_tap_time[2] = 0;
-        square.held_buttons |= bit;
-        square.latched_buttons |= bit;
-        square_send_mouse(win, SquarePart::Scroll, true);
-      }
-      else {
-        square.last_tap_time[2] = time;
+      /* Tap = middle click at the cursor. No double-tap latch: holding
+       * the middle button is the right strip's job, and while it is
+       * latched a tap here sends nothing (unlatch only on the strip).
+       * Dragging still scrolls, latched or not. */
+      if (!(square.latched_buttons & 4u)) {
         square_send_mouse(win, SquarePart::Scroll, true);
         square_send_mouse(win, SquarePart::Scroll, false);
       }
     }
     else if (tap && part == SquarePart::Letters) {
-      square.letters_open = !square.letters_open;
-      square.scroll = 0.0f;
+      /* Pinned means always visible: the panel button cannot hide it,
+       * unpin first. Unpinned toggles as before. */
+      square.letters_open = square.kb_pinned ? true : !square.letters_open;
     }
     else if (tap && part == SquarePart::Trackpad) {
       square.trackpad = !square.trackpad;
     }
-    else if (tap && part == SquarePart::Letter && letter >= 0) {
-      square.letters_open = false;
-      square_send_letter(win, letter);
+    else if (part == SquarePart::Letter && letter >= 0) {
+      if (kb_keys[letter].kind != 2) {
+        square_send_key(win, letter, false);
+      }
+      /* Unpinned panel closes on key use; while the key was held it
+       * stayed open for the repeat, and closes now on release. */
+      if (!square.kb_pinned) {
+        square.letters_open = false;
+      }
     }
   }
   wheel_redraw(win);
@@ -1131,14 +1362,6 @@ static void square_draw_keyboard_glyph(const rctf &rect, const uchar color[4])
   immVertex2f(pos, cx - w * 0.28f, bar_y + dot * 0.7f);
   immEnd();
   immUnbindProgram();
-}
-
-static int square_letter_icon(const int index)
-{
-  if (index < 26) {
-    return ICON_EVENT_A + index;
-  }
-  return index == 26 ? ICON_EVENT_TAB : index == 27 ? ICON_EVENT_ESC : ICON_EVENT_DEL;
 }
 
 /** Cursor-arrow glyph with a dotted trail for the trackpad button,
@@ -1297,13 +1520,17 @@ static void square_draw(wmWindow *win)
   GPU_blend(GPU_BLEND_ALPHA);
   square_draw_box(layout.frame, frame_fill, outline, 0.45f * u);
 
-  /* Scroll bar: selected colors while the middle button is latched. */
+  /* Scroll slider: drag rolls, tap is the middle click. The middle
+   * latch lives on the right strip, highlighted while latched. */
   const bool middle_latched = (square.latched_buttons & 4u) != 0;
-  rgba_uchar_to_float(fill, middle_latched ? colors.inner_sel : colors.inner);
+  rgba_uchar_to_float(fill, colors.inner);
   square_draw_box(layout.scroll_bar, fill, outline, 0.35f * u);
-  square_draw_scroll_lines(square,
-                           layout.scroll_bar,
-                           middle_latched ? colors.text_sel : colors.text);
+  square_draw_scroll_lines(square, layout.scroll_bar, colors.text);
+  rgba_uchar_to_float(fill, middle_latched ? colors.inner_sel : colors.inner);
+  square_draw_box(layout.lock_middle, fill, outline, 0.35f * u);
+  square_draw_lock_glyph(layout.lock_middle,
+                         middle_latched ? colors.text_sel : colors.text,
+                         middle_latched);
 
   /* Lock buttons: highlighted while their click is latched. */
   const struct {
@@ -1361,38 +1588,100 @@ static void square_draw(wmWindow *win)
                              square.trackpad ? colors.text_sel : colors.text);
 
   if (square.letters_open) {
+    /* Key repeat while held, physical-keyboard style. Holding still
+     * emits no touch events, so the draw loop is the clock: tag a
+     * redraw every frame while a key contact is down and fire repeats
+     * when due. Ctrl latched on the wheel + holding Z repeats undo
+     * until release or the history ends. */
+    const uint64_t now = GHOST_ISystem::getSystem()->getMilliSeconds();
+    for (Square::Contact &contact : square.contacts) {
+      if (contact.part == SquarePart::Letter && contact.letter >= 0 &&
+          kb_keys[contact.letter].kind == 0)
+      {
+        wheel_redraw(win);
+        if (now >= contact.next_repeat) {
+          contact.next_repeat = now + kb_repeat_rate_ms;
+          square_send_key(win, contact.letter, true);
+          square_send_key(win, contact.letter, false);
+        }
+      }
+    }
+    /* Backing panel covering the whole keyboard, top strip with pin. */
     square_draw_box(layout.panel, frame_fill, outline, 0.45f * u);
-    const float step = layout.cell + 0.18f * u;
-    GPU_scissor_test(true);
-    GPU_scissor(int(layout.panel.xmin),
-                int(layout.panel.ymin),
-                int(BLI_rctf_size_x(&layout.panel)),
-                int(BLI_rctf_size_y(&layout.panel)));
-    for (int index = 0; index < square_letter_count; index++) {
-      const int col = index % square_cols_visible;
-      const int row = index / square_cols_visible;
-      const float cell_x = layout.panel.xmin + layout.pad + col * step;
-      const float cell_y = layout.panel.ymax - layout.pad - (row + 1) * layout.cell -
-                           row * 0.18f * u + square.scroll;
-      const rctf cell = {cell_x, cell_x + layout.cell, cell_y, cell_y + layout.cell};
-      if (cell.ymax < layout.panel.ymin || cell.ymin > layout.panel.ymax) {
-        continue;
+    rgba_uchar_to_float(fill, colors.inner);
+    float strip_fill[4] = {fill[0] * 0.8f, fill[1] * 0.8f, fill[2] * 0.8f, 0.95f};
+    square_draw_box(layout.panel_bar, strip_fill, outline, 0.3f * u);
+    rgba_uchar_to_float(fill, square.kb_pinned ? colors.inner_sel : colors.inner);
+    square_draw_box(layout.pin_btn, fill, outline, 0.3f * u);
+    {
+      /* Pin glyph: head circle and stem, filled colors when pinned. */
+      const uchar *pin_color = square.kb_pinned ? colors.text_sel : colors.text;
+      float col[4];
+      rgba_uchar_to_float(col, pin_color);
+      const float cx = BLI_rctf_cent_x(&layout.pin_btn);
+      const float cy = BLI_rctf_cent_y(&layout.pin_btn);
+      const float r = 0.22f * layout.key_unit;
+      GPUVertFormat *format = immVertexFormat();
+      const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+      immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+      immUniformColor4fv(col);
+      constexpr int segments = 16;
+      immBegin(GPU_PRIM_LINE_STRIP, segments + 1);
+      for (int i = 0; i <= segments; i++) {
+        const float angle = DEG2RADF(360.0f * float(i) / float(segments));
+        immVertex2f(pos, cx + r * std::cos(angle), cy + r * 0.6f + r * std::sin(angle));
+      }
+      immEnd();
+      immBegin(GPU_PRIM_LINES, 2);
+      immVertex2f(pos, cx, cy - r * 0.4f);
+      immVertex2f(pos, cx, cy - r * 1.8f);
+      immEnd();
+      immUnbindProgram();
+    }
+    for (int i = 0; i < kb_key_count; i++) {
+      const KbKey &key = kb_keys[i];
+      const rctf rect = kb_key_rect(layout, key);
+      bool pressed = false;
+      for (const Square::Contact &contact : square.contacts) {
+        pressed |= contact.part == SquarePart::Letter && contact.letter == i;
+      }
+      const bool toggled = (key.kind == 1 && square.kb_caps) ||
+                           (key.kind == 2 && square.kb_numlock);
+      rgba_uchar_to_float(fill, (pressed || toggled) ? colors.inner_sel : colors.inner);
+      square_draw_box(rect, fill, outline, 0.18f * layout.key_unit);
+    }
+    /* Key labels, centered, sized to the compact keys. */
+    const int font_id = BLF_default();
+    for (int i = 0; i < kb_key_count; i++) {
+      const KbKey &key = kb_keys[i];
+      const rctf rect = kb_key_rect(layout, key);
+      const float key_h = BLI_rctf_size_y(&rect);
+      float size = std::clamp(key_h * 0.42f, 8.0f, 15.0f * UI_SCALE_FAC);
+      BLF_size(font_id, size);
+      const float label_w = BLF_width(font_id, key.label, std::strlen(key.label));
+      const float avail = BLI_rctf_size_x(&rect) * 0.92f;
+      if (label_w > avail && label_w > 0.0f) {
+        size *= avail / label_w;
+        BLF_size(font_id, size);
       }
       bool pressed = false;
       for (const Square::Contact &contact : square.contacts) {
-        pressed |= contact.part == SquarePart::Letter && contact.letter == index &&
-                   !contact.moved;
+        pressed |= contact.part == SquarePart::Letter && contact.letter == i;
       }
-      rgba_uchar_to_float(fill, pressed ? colors.inner_sel : colors.inner);
-      square_draw_box(cell, fill, outline, 0.3f * u);
-      wheel_draw_icon(square_letter_icon(index),
-                      BLI_rctf_cent_x(&cell),
-                      BLI_rctf_cent_y(&cell),
-                      1.05f * u,
-                      pressed ? colors.text_sel : colors.text,
-                      pressed);
+      const bool toggled = (key.kind == 1 && square.kb_caps) ||
+                           (key.kind == 2 && square.kb_numlock);
+      float text_col[4];
+      rgba_uchar_to_float(text_col,
+                          (pressed || toggled) ? colors.text_sel : colors.text);
+      BLF_color4fv(font_id, text_col);
+      const float text_w = BLF_width(font_id, key.label, std::strlen(key.label));
+      BLF_position(font_id,
+                   BLI_rctf_cent_x(&rect) - text_w * 0.5f,
+                   BLI_rctf_cent_y(&rect) - size * 0.36f,
+                   0.0f);
+      BLF_draw(font_id, key.label, std::strlen(key.label));
     }
-    GPU_scissor_test(false);
+    BLF_batch_draw_flush();
   }
   if (square.trackpad) {
     /* Cursor marker: a small ring with cross ticks at the cursor, so he can
@@ -1476,6 +1765,36 @@ void wm_modifier_wheel_draw(wmWindow *win)
  * pull them back inside if the window changed size or orientation since.
  * \{ */
 
+/** After any file read (ordinary .blend, new project, startup): the
+ * mouse square must still be there. Loading replaces the wmWindow and
+ * the substitute step copies the square over, but guarantee it here too
+ * so no future path that recreates the runtime can lose it silently --
+ * that was the run #26 report: square gone after loading a save or a
+ * new project, back only after closing and reopening the app. */
+void wm_touch_overlay_after_file_read(wmWindow *win)
+{
+#ifdef __ANDROID__
+  Square &square = win->runtime->mouse_square;
+  square.enabled = true;
+  kb_pin_load(win);
+  const int2 size = WM_window_native_pixel_size(win);
+  __android_log_print(ANDROID_LOG_INFO,
+                      "blender",
+                      "[MouseSquare] after file read enabled=%d pos=%.0f,%.0f window=%dx%d "
+                      "kb_open=%d kb_pinned=%d",
+                      int(square.enabled),
+                      square.pos[0],
+                      square.pos[1],
+                      size[0],
+                      size[1],
+                      int(square.letters_open),
+                      int(square.kb_pinned));
+  wheel_redraw(win);
+#else
+  (void)win;
+#endif
+}
+
 void wm_touch_overlay_positions_sync(wmWindowManager *wm)
 {
   float bar_pos[2] = {-1.0f, -1.0f};
@@ -1505,7 +1824,10 @@ void wm_touch_overlay_positions_apply(wmWindow *win)
   square.latched_buttons = 0;
   square.last_tap_time[0] = square.last_tap_time[1] = square.last_tap_time[2] = 0;
   square.contacts.clear();
-  square.letters_open = false;
+  /* Pinned keyboard panel stays visible; its place returns to the
+   * initial one on a startup read (position is never saved). */
+  square.letters_open = square.kb_pinned;
+  square.kb_pos[0] = square.kb_pos[1] = -1.0f;
   /* Trackpad mode never survives into a new context: the approved absolute
    * base is what greets him, he turns the trackpad on when he wants it. */
   square.trackpad = false;
