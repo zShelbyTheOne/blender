@@ -208,6 +208,63 @@ static bool square_trackpad(void *user_data)
   return win && win->runtime->mouse_square.trackpad;
 }
 
+/**
+ * Direct-touch regions (Shelby, 28/12/2026): the XYZ navigation globe and
+ * the KEYBOARD status-bar button answer the finger itself, separated from
+ * the screen mode -- relative trackpad or absolute touch, a finger landing
+ * on them acts there instead of at the relative cursor. GHOST asks this on
+ * contact down and, inside a region, reports the contact as an absolute
+ * left-button press/drag at the finger.
+ *
+ * [PREMISSA] The exact button/gizmo rectangles are not exposed to the
+ * window manager, so both regions are approximated from the layout that
+ * places them: KEYBOARD is the first button at the far left of the status
+ * bar (space_statusbar.py), taken as the leftmost stretch of that area;
+ * the globe center/radius follow view3d_gizmo_navigate.cc (offset 10 +
+ * half of U.gizmo_size_navigate_v3d from the visible top-right corner of
+ * the view3d window region). Validate on the G30: tapping KEYBOARD and
+ * dragging the globe with trackpad mode on.
+ */
+static bool square_direct_touch(void *user_data, int32_t x, int32_t y)
+{
+  wmWindow *win = static_cast<wmWindow *>(user_data);
+  if (!win) {
+    return false;
+  }
+  wm_cursor_position_from_ghost_client_coords(win, &x, &y);
+  const int xy[2] = {x, y};
+  const bScreen *screen = WM_window_get_active_screen(win);
+  if (!screen) {
+    return false;
+  }
+  for (const ScrArea &area : screen->areabase) {
+    if (!BLI_rcti_isect_pt_v(&area.totrct, xy)) {
+      continue;
+    }
+    if (area.spacetype == SPACE_STATUSBAR) {
+      /* KEYBOARD button at the far left of the status bar. */
+      return xy[0] < area.totrct.xmin + int(6.5f * UI_UNIT_X);
+    }
+    if (area.spacetype == SPACE_VIEW3D) {
+      /* XYZ globe at the visible top-right of the window region. */
+      for (const ARegion &region : area.regionbase) {
+        if (region.regiontype != RGN_TYPE_WINDOW) {
+          continue;
+        }
+        const float radius = (U.gizmo_size_navigate_v3d * 0.5f) * UI_SCALE_FAC;
+        const float cx = region.winrct.xmax - UI_SCALE_FAC * (10.0f + U.gizmo_size_navigate_v3d * 0.5f);
+        const float cy = region.winrct.ymax - UI_SCALE_FAC * (10.0f + U.gizmo_size_navigate_v3d * 0.5f);
+        const float dx = xy[0] - cx, dy = xy[1] - cy;
+        const float reach = radius * 1.2f;
+        return dx * dx + dy * dy <= reach * reach;
+      }
+      return false;
+    }
+    return false;
+  }
+  return false;
+}
+
 void wm_modifier_wheel_init(wmWindow *win)
 {
   Wheel &wheel = win->runtime->modifier_wheel;
@@ -233,6 +290,8 @@ void wm_modifier_wheel_init(wmWindow *win)
       ->setTouchLatchCallback(square_mouse_latched);
   static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
       ->setTouchTrackpadCallback(square_trackpad);
+  static_cast<GHOST_IWindow *>(win->runtime->ghostwin)
+      ->setTouchDirectCallback(square_direct_touch);
 }
 
 static bool wheel_has_modal_interaction(const wmWindow *win)
@@ -373,10 +432,12 @@ void wm_modifier_wheel_release(wmWindow *win, const uint64_t time)
   if (square.held_buttons & 2u) {
     square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Right, false);
   }
+  if (square.held_buttons & 4u) {
+    square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Scroll, false);
+  }
   square.held_buttons = 0;
   square.latched_buttons = 0;
-  square.last_tap_time[0] = square.last_tap_time[1] = 0;
-  square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
+  square.last_tap_time[0] = square.last_tap_time[1] = square.last_tap_time[2] = 0;
   square.contacts.clear();
   square.letters_open = false;
   square.trackpad = false;
@@ -595,19 +656,24 @@ static void wheel_draw_button(const Wheel &wheel, const Button button, const int
 /* -------------------------------------------------------------------- */
 /** \name Mouse square (Shelby, 26/12/2026)
  *
- * Floating frame with two click squares (native MOUSE_LMB/RMB icons, no text)
- * over a rectangle that opens a letter panel: rows of five in alphabetical
- * order (ABCDE / FGHIJ / ...), three rows visible, sliding vertically. Letters
- * fire with the modifier wheel's latched Ctrl/Alt/Shift and the grid closes.
- * Repositions like the wheel (drag the frame, or drag the rectangle; tap the
- * rectangle to open/close) and keeps its place for the session. No scroll
- * wheel: zoom stays two fingers, as approved.
+ * Floating frame (Shelby's design, approved on tappable previews
+ * 28/12/2026): a scroll bar down the left side (drag = mouse wheel at the
+ * cursor, tap = middle click, double-tap latches the middle button so
+ * another finger orbits), half-height lock buttons over the two click
+ * squares (native MOUSE_LMB/RMB icons, no text; one tap latches that
+ * click, double-tapping the clicks themselves no longer does), and a
+ * bottom row of two squares the same size as the clicks: the letter panel
+ * (rows of five, ABCDE / FGHIJ / ..., three rows visible, sliding
+ * vertically, letters fire with the wheel's latched Ctrl/Alt/Shift and
+ * the grid closes) and the relative-trackpad switch. Repositions like the
+ * wheel: drag the frame or either bottom button; tap acts. Click-button
+ * size is untouched from the approved square; the frame grows around it.
  * \{ */
 
 using Square = bke::WindowRuntime::MouseSquare;
 using SquarePart = Square::Part;
 
-static constexpr int square_letter_count = 30; /* Trackpad toggle, A-Z, Tab, Esc, Del. */
+static constexpr int square_letter_count = 29; /* A-Z, Tab, Esc, Del. */
 static constexpr int square_cols_visible = 5;
 static constexpr int square_rows_visible = 3;
 
@@ -619,7 +685,9 @@ static float square_unit()
 static float2 square_frame_size()
 {
   const float u = square_unit();
-  return {5.4f * u, 4.8f * u};
+  /* Scroll bar + gap + the two approved 2.2u-wide click columns, and
+   * bottom squares + clicks + half-height locks stacked with gaps. */
+  return {6.8f * u, 6.425f * u};
 }
 
 static void square_clamp(wmWindow *win)
@@ -652,7 +720,7 @@ static void square_clamp(wmWindow *win)
 }
 
 struct SquareLayout {
-  rctf frame, left, right, rect, panel;
+  rctf frame, scroll_bar, lock_left, lock_right, left, right, letters, trackpad_btn, panel;
   float cell, gap, pad;
 };
 
@@ -664,15 +732,27 @@ static SquareLayout square_layout(wmWindow *win)
   const float pad = 0.35f * u, gap = 0.3f * u;
   const float2 size = square_frame_size();
   const float x = square.pos[0], y = square.pos[1];
-  const float rect_h = 1.75f * u;
-  const float button_y0 = y + pad + rect_h + gap;
+  /* Click squares keep their approved size; every other button derives
+   * from it (locks half its height, bottom row the same square). */
+  const float btn_w = 2.2f * u, btn_h = 2.05f * u, lock_h = btn_h * 0.5f;
+  const float col_x = x + pad + 1.1f * u + gap;
+  const float bottom_y = y + pad;
+  const float click_y = bottom_y + btn_h + gap;
+  const float lock_y = click_y + btn_h + gap;
   SquareLayout layout;
   layout.pad = pad;
   layout.gap = gap;
   layout.frame = {x, x + size.x, y, y + size.y};
-  layout.left = {x + pad, x + size.x * 0.5f - gap * 0.5f, button_y0, y + size.y - pad};
-  layout.right = {x + size.x * 0.5f + gap * 0.5f, x + size.x - pad, button_y0, y + size.y - pad};
-  layout.rect = {x + pad, x + size.x - pad, y + pad, y + pad + rect_h};
+  layout.scroll_bar = {x + pad, x + pad + 1.1f * u, y + pad, y + size.y - pad};
+  layout.lock_left = {col_x, col_x + btn_w, lock_y, lock_y + lock_h};
+  layout.lock_right = {col_x + btn_w + gap, col_x + 2.0f * btn_w + gap, lock_y, lock_y + lock_h};
+  layout.left = {col_x, col_x + btn_w, click_y, click_y + btn_h};
+  layout.right = {col_x + btn_w + gap, col_x + 2.0f * btn_w + gap, click_y, click_y + btn_h};
+  layout.letters = {col_x, col_x + btn_w, bottom_y, bottom_y + btn_h};
+  layout.trackpad_btn = {col_x + btn_w + gap,
+                         col_x + 2.0f * btn_w + gap,
+                         bottom_y,
+                         bottom_y + btn_h};
   /* Letter panel glued above the square, right edges aligned; below if no room. */
   layout.cell = 1.5f * u;
   const float panel_w = square_cols_visible * layout.cell +
@@ -738,14 +818,26 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
     *r_letter = square_letter_at(win, layout, xy);
     return SquarePart::Letter;
   }
+  if (square_rect_contains(layout.scroll_bar, xy)) {
+    return SquarePart::Scroll;
+  }
+  if (square_rect_contains(layout.lock_left, xy)) {
+    return SquarePart::LockLeft;
+  }
+  if (square_rect_contains(layout.lock_right, xy)) {
+    return SquarePart::LockRight;
+  }
   if (square_rect_contains(layout.left, xy)) {
     return SquarePart::Left;
   }
   if (square_rect_contains(layout.right, xy)) {
     return SquarePart::Right;
   }
-  if (square_rect_contains(layout.rect, xy)) {
-    return SquarePart::Rect;
+  if (square_rect_contains(layout.letters, xy)) {
+    return SquarePart::Letters;
+  }
+  if (square_rect_contains(layout.trackpad_btn, xy)) {
+    return SquarePart::Trackpad;
   }
   if (square_rect_contains(layout.frame, xy)) {
     return SquarePart::Frame;
@@ -756,8 +848,24 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
 static void square_send_mouse(wmWindow *win, const SquarePart part, const bool press)
 {
   wmEvent event = *win->runtime->eventstate;
-  event.type = part == SquarePart::Left ? LEFTMOUSE : RIGHTMOUSE;
+  event.type = part == SquarePart::Left    ? LEFTMOUSE :
+               part == SquarePart::Right   ? RIGHTMOUSE :
+                                             MIDDLEMOUSE;
   event.val = press ? KM_PRESS : KM_RELEASE;
+  event.flag = eWM_EventFlag(0);
+  event.utf8_buf[0] = '\0';
+  WM_event_add(win, &event);
+}
+
+/** One mouse-wheel notch at the cursor (scroll bar drag). Copying the
+ * event state aims it where the cursor sits -- viewport zoom, menu scroll,
+ * proportional falloff in a modal operator -- in any editor, with the
+ * modifier wheel's latched Ctrl/Alt/Shift carried along. */
+static void square_send_wheel(wmWindow *win, const bool up)
+{
+  wmEvent event = *win->runtime->eventstate;
+  event.type = up ? WHEELUPMOUSE : WHEELDOWNMOUSE;
+  event.val = KM_PRESS;
   event.flag = eWM_EventFlag(0);
   event.utf8_buf[0] = '\0';
   WM_event_add(win, &event);
@@ -790,11 +898,10 @@ static void square_send_letter(wmWindow *win, const int index)
   WM_event_add(win, &event);
 }
 
-/* Double-tap timing for the mouse buttons: the second tap must land within this
- * long of the first tap lifting, and a tap itself may last at most this long.
- * A plain tap is never delayed waiting to see whether a second one comes: it
- * clicks on contact and releases on lift exactly as before, and the second tap
- * of a double-tap presses again and stays down (latched). */
+/* Tap timing: a tap itself may last at most this long, and the scroll
+ * bar's middle-button latch pairs two taps landing within the window.
+ * The click buttons no longer latch by double-tap (Shelby, 28/12/2026):
+ * the half-height lock buttons above them own the latch, one tap each. */
 static constexpr uint64_t square_double_tap_window_ms = 350;
 static constexpr uint64_t square_tap_max_ms = 500;
 
@@ -833,36 +940,36 @@ static bool square_contact(wmWindow *win,
     contact.origin[1] = square.pos[1];
     contact.scroll0 = square.scroll;
     contact.down_time = time;
-    if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
+    contact.last_y = float(xy[1]);
+    if (ELEM(part, SquarePart::LockLeft, SquarePart::LockRight)) {
+      /* Lock buttons toggle on contact, like the wheel's modifiers: one
+       * tap latches the click below it pressed (highlighted, another
+       * finger drags with it held), one tap again lets go. */
+      const int button = part == SquarePart::LockLeft ? 0 : 1;
+      const uint32_t bit = 1u << button;
+      const SquarePart click = button == 0 ? SquarePart::Left : SquarePart::Right;
+      if (square.latched_buttons & bit) {
+        square.latched_buttons &= ~bit;
+        square.held_buttons &= ~bit;
+        square_send_mouse(win, click, false);
+      }
+      else if (!(square.held_buttons & bit)) {
+        square.held_buttons |= bit;
+        square.latched_buttons |= bit;
+        square_send_mouse(win, click, true);
+      }
+    }
+    else if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
       const int button = part == SquarePart::Left ? 0 : 1;
       const uint32_t bit = 1u << button;
       if (square.latched_buttons & bit) {
-        /* Already held down by the latch: this contact sends nothing. If it is
-         * the second tap of a pair, it lets go right on contact, so the release
-         * is felt immediately instead of after the tap completes. */
-        contact.latched_tap = true;
-        if (square.unlatch_tap_time[button] != 0 &&
-            time - square.unlatch_tap_time[button] <= square_double_tap_window_ms)
-        {
-          square.unlatch_tap_time[button] = 0;
-          square.latched_buttons &= ~bit;
-          square.held_buttons &= ~bit;
-          square_send_mouse(win, part, false);
-        }
+        /* Already held by its lock button: this contact sends nothing, so
+         * touching the click never physically releases the latch. */
+        contact.swallowed = true;
       }
       else {
         square.held_buttons |= bit;
         square_send_mouse(win, part, true);
-        if (square.last_tap_time[button] != 0 &&
-            time - square.last_tap_time[button] <= square_double_tap_window_ms)
-        {
-          /* Second tap of a double-tap: this press stays down after the finger
-           * lifts, highlighted like a latched modifier, until a double-tap on
-           * the same button (or focus loss / wheel toggle) releases it. */
-          square.last_tap_time[button] = 0;
-          square.latched_buttons |= bit;
-          contact.latch_press = true;
-        }
       }
     }
     square.contacts.append(contact);
@@ -877,7 +984,9 @@ static bool square_contact(wmWindow *win,
   const float threshold = 5.0f * UI_SCALE_FAC;
   contact.moved |= dx * dx + dy * dy > threshold * threshold;
   if (phase == GHOST_TTouchPhase::Motion && contact.moved) {
-    if (ELEM(contact.part, SquarePart::Frame, SquarePart::Rect)) {
+    if (ELEM(contact.part, SquarePart::Frame, SquarePart::Letters, SquarePart::Trackpad)) {
+      /* Dragging the frame or either bottom button repositions the set;
+       * a tap on a bottom button acts instead (below). */
       square.pos[0] = contact.origin[0] + dx;
       square.pos[1] = contact.origin[1] + dy;
       square_clamp(win);
@@ -887,54 +996,82 @@ static bool square_contact(wmWindow *win,
       /* Dragging up (dy > 0) pulls the rows up, revealing the ones below. */
       square.scroll = std::clamp(contact.scroll0 + dy, 0.0f, square_scroll_max(layout));
     }
+    else if (contact.part == SquarePart::Scroll) {
+      /* Wheel drag: the lines follow the finger and a notch fires per
+       * step of travel. Dragging up rolls up, like the wheel. */
+      const float step_dy = float(xy[1]) - contact.last_y;
+      contact.last_y = float(xy[1]);
+      square.wheel_offset += step_dy;
+      contact.wheel_accum += step_dy;
+      const float notch = 0.45f * square_unit();
+      while (contact.wheel_accum >= notch) {
+        contact.wheel_accum -= notch;
+        square_send_wheel(win, true);
+      }
+      while (contact.wheel_accum <= -notch) {
+        contact.wheel_accum += notch;
+        square_send_wheel(win, false);
+      }
+    }
   }
   if (ELEM(phase, GHOST_TTouchPhase::Up, GHOST_TTouchPhase::Cancel)) {
     const SquarePart part = contact.part;
     const int letter = contact.letter;
     const bool tap = phase == GHOST_TTouchPhase::Up && !contact.moved;
-    const bool latch_press = contact.latch_press;
-    const bool latched_tap = contact.latched_tap;
+    const bool swallowed = contact.swallowed;
     const bool short_tap = tap && time - contact.down_time <= square_tap_max_ms;
     square.contacts.remove_and_reorder(index);
     if (ELEM(part, SquarePart::Left, SquarePart::Right)) {
-      const int button = part == SquarePart::Left ? 0 : 1;
-      const uint32_t bit = 1u << button;
-      if (latch_press) {
-        /* The finger that latched the button lifts (or is cancelled because the
-         * dragging finger arrived): the press stays. Nothing is sent. */
-      }
-      else if (latched_tap) {
-        /* A tap on the latched button only arms the unlatch pair; a hold or a
-         * slide disarms it, so letting go always takes two clean taps. */
-        square.unlatch_tap_time[button] =
-            (short_tap && (square.latched_buttons & bit)) ? time : 0;
-      }
-      else {
-        square.held_buttons &= ~bit;
-        square_send_mouse(win, part, false);
-        /* Only a clean short tap can be the first half of a double-tap: a hold
-         * that dragged something, released and pressed again quickly must not
-         * latch by accident. */
-        square.last_tap_time[button] = short_tap ? time : 0;
+      if (!swallowed) {
+        const int button = part == SquarePart::Left ? 0 : 1;
+        const uint32_t bit = 1u << button;
+        if (!(square.latched_buttons & bit)) {
+          square.held_buttons &= ~bit;
+          square_send_mouse(win, part, false);
+        }
       }
     }
-    else if (tap && part == SquarePart::Rect) {
-      /* Tap opens/closes the letters, dragging repositions. Holding still
-       * no longer toggles anything (run #25, Shelby's request): the
-       * relative-mode switch is the first cell inside the panel. */
+    else if (part == SquarePart::Scroll && short_tap) {
+      /* Tap = middle click at the cursor; a second tap inside the window
+       * latches the middle button instead, so another finger orbits the
+       * view relative to the cursor. Two taps again let go. The first
+       * tap of a pair still clicks, never delayed. */
+      const uint32_t bit = 4u;
+      const bool paired = square.last_tap_time[2] != 0 &&
+                          time - square.last_tap_time[2] <= square_double_tap_window_ms;
+      if (square.latched_buttons & bit) {
+        if (paired) {
+          square.last_tap_time[2] = 0;
+          square.latched_buttons &= ~bit;
+          square.held_buttons &= ~bit;
+          square_send_mouse(win, SquarePart::Scroll, false);
+        }
+        else {
+          square.last_tap_time[2] = time;
+        }
+      }
+      else if (paired) {
+        square.last_tap_time[2] = 0;
+        square.held_buttons |= bit;
+        square.latched_buttons |= bit;
+        square_send_mouse(win, SquarePart::Scroll, true);
+      }
+      else {
+        square.last_tap_time[2] = time;
+        square_send_mouse(win, SquarePart::Scroll, true);
+        square_send_mouse(win, SquarePart::Scroll, false);
+      }
+    }
+    else if (tap && part == SquarePart::Letters) {
       square.letters_open = !square.letters_open;
       square.scroll = 0.0f;
     }
+    else if (tap && part == SquarePart::Trackpad) {
+      square.trackpad = !square.trackpad;
+    }
     else if (tap && part == SquarePart::Letter && letter >= 0) {
       square.letters_open = false;
-      if (letter == 0) {
-        /* First panel cell: relative trackpad on/off, closing the panel
-         * so the mode is usable immediately, in any editor. */
-        square.trackpad = !square.trackpad;
-      }
-      else {
-        square_send_letter(win, letter - 1);
-      }
+      square_send_letter(win, letter);
     }
   }
   wheel_redraw(win);
@@ -1004,7 +1141,7 @@ static int square_letter_icon(const int index)
   return index == 26 ? ICON_EVENT_TAB : index == 27 ? ICON_EVENT_ESC : ICON_EVENT_DEL;
 }
 
-/** Cursor-arrow glyph with a dotted trail for the panel's trackpad cell,
+/** Cursor-arrow glyph with a dotted trail for the trackpad button,
  * drawn as shapes in the wheel's style (no text, like the square itself). */
 static void square_draw_trackpad_glyph(const rctf &rect, const uchar color[4])
 {
@@ -1040,6 +1177,82 @@ static void square_draw_trackpad_glyph(const rctf &rect, const uchar color[4])
     immVertex2f(pos, kx - dot, ky + dot);
   }
   immEnd();
+  immUnbindProgram();
+}
+
+/** Padlock glyph for the lock buttons, drawn as shapes in the wheel's
+ * style: shackle arc over a body, filled when latched. */
+static void square_draw_lock_glyph(const rctf &rect, const uchar color[4], const bool locked)
+{
+  float col[4];
+  rgba_uchar_to_float(col, color);
+  const float cx = BLI_rctf_cent_x(&rect), cy = BLI_rctf_cent_y(&rect);
+  const float u = square_unit();
+  const float w = 0.62f * u, h = 0.5f * u;
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  immUniformColor4fv(col);
+  /* Body. */
+  immBegin(locked ? GPU_PRIM_TRIS : GPU_PRIM_LINES, locked ? 6 : 8);
+  if (locked) {
+    immVertex2f(pos, cx - w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx - w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx - w * 0.5f, cy + h * 0.1f);
+  }
+  else {
+    immVertex2f(pos, cx - w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy - h * 0.7f);
+    immVertex2f(pos, cx + w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx + w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx - w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx - w * 0.5f, cy + h * 0.1f);
+    immVertex2f(pos, cx - w * 0.5f, cy - h * 0.7f);
+  }
+  immEnd();
+  /* Shackle: half ring over the body, swung open when not latched. */
+  const float r = w * 0.34f;
+  const float shackle_cx = locked ? cx : cx + r * 0.55f;
+  constexpr int segments = 12;
+  immBegin(GPU_PRIM_LINE_STRIP, segments + 1);
+  for (int i = 0; i <= segments; i++) {
+    const float angle = DEG2RADF(180.0f * float(i) / float(segments));
+    immVertex2f(pos, shackle_cx + r * std::cos(angle), cy + h * 0.1f + r * std::sin(angle));
+  }
+  immEnd();
+  immUnbindProgram();
+}
+
+/** Scroll-bar lines: horizontal ridges that slide with the finger and
+ * fade out at both ends of the bar, like a wheel's tread passing. */
+static void square_draw_scroll_lines(const Square &square,
+                                     const rctf &rect,
+                                     const uchar color[4])
+{
+  float col[4];
+  rgba_uchar_to_float(col, color);
+  const float spacing = 0.32f * square_unit();
+  const float fade = 1.2f * square_unit();
+  float offset = std::fmod(square.wheel_offset, spacing);
+  if (offset < 0.0f) {
+    offset += spacing;
+  }
+  GPUVertFormat *format = immVertexFormat();
+  const uint pos = GPU_vertformat_attr_add(format, "pos", gpu::VertAttrType::SFLOAT_32_32);
+  immBindBuiltinProgram(GPU_SHADER_3D_UNIFORM_COLOR);
+  for (float y = rect.ymin + offset; y < rect.ymax; y += spacing) {
+    const float edge = std::min(y - rect.ymin, rect.ymax - y);
+    float line_col[4] = {col[0], col[1], col[2], col[3] * std::clamp(edge / fade, 0.0f, 1.0f)};
+    immUniformColor4fv(line_col);
+    immBegin(GPU_PRIM_LINES, 2);
+    immVertex2f(pos, rect.xmin + 0.18f * square_unit(), y);
+    immVertex2f(pos, rect.xmax - 0.18f * square_unit(), y);
+    immEnd();
+  }
   immUnbindProgram();
 }
 
@@ -1084,6 +1297,29 @@ static void square_draw(wmWindow *win)
   GPU_blend(GPU_BLEND_ALPHA);
   square_draw_box(layout.frame, frame_fill, outline, 0.45f * u);
 
+  /* Scroll bar: selected colors while the middle button is latched. */
+  const bool middle_latched = (square.latched_buttons & 4u) != 0;
+  rgba_uchar_to_float(fill, middle_latched ? colors.inner_sel : colors.inner);
+  square_draw_box(layout.scroll_bar, fill, outline, 0.35f * u);
+  square_draw_scroll_lines(square,
+                           layout.scroll_bar,
+                           middle_latched ? colors.text_sel : colors.text);
+
+  /* Lock buttons: highlighted while their click is latched. */
+  const struct {
+    rctf rect;
+    uint32_t bit;
+  } locks[] = {
+      {layout.lock_left, 1u},
+      {layout.lock_right, 2u},
+  };
+  for (const auto &lock : locks) {
+    const bool latched = (square.latched_buttons & lock.bit) != 0;
+    rgba_uchar_to_float(fill, latched ? colors.inner_sel : colors.inner);
+    square_draw_box(lock.rect, fill, outline, 0.3f * u);
+    square_draw_lock_glyph(lock.rect, latched ? colors.text_sel : colors.text, latched);
+  }
+
   const struct {
     rctf rect;
     SquarePart part;
@@ -1093,7 +1329,7 @@ static void square_draw(wmWindow *win)
       {layout.right, SquarePart::Right, ICON_MOUSE_RMB},
   };
   for (const auto &button : buttons) {
-    /* Held includes latched: a double-tapped button stays in the selected
+    /* Held includes latched: a locked button stays in the selected
      * colors after the finger lifts, exactly like a latched Ctrl/Alt/Shift. */
     const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
     rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
@@ -1112,10 +1348,17 @@ static void square_draw(wmWindow *win)
                     held);
   }
 
-  const bool rect_active = square.letters_open || square.trackpad;
-  rgba_uchar_to_float(fill, rect_active ? colors.inner_sel : colors.inner);
-  square_draw_box(layout.rect, fill, outline, 0.35f * u);
-  square_draw_keyboard_glyph(layout.rect, rect_active ? colors.text_sel : colors.text);
+  /* Bottom squares, same size and highlight behavior as the clicks:
+   * letters highlighted while the panel is open, trackpad while the
+   * relative mode is on. */
+  rgba_uchar_to_float(fill, square.letters_open ? colors.inner_sel : colors.inner);
+  square_draw_box(layout.letters, fill, outline, 0.35f * u);
+  square_draw_keyboard_glyph(layout.letters,
+                             square.letters_open ? colors.text_sel : colors.text);
+  rgba_uchar_to_float(fill, square.trackpad ? colors.inner_sel : colors.inner);
+  square_draw_box(layout.trackpad_btn, fill, outline, 0.35f * u);
+  square_draw_trackpad_glyph(layout.trackpad_btn,
+                             square.trackpad ? colors.text_sel : colors.text);
 
   if (square.letters_open) {
     square_draw_box(layout.panel, frame_fill, outline, 0.45f * u);
@@ -1140,23 +1383,14 @@ static void square_draw(wmWindow *win)
         pressed |= contact.part == SquarePart::Letter && contact.letter == index &&
                    !contact.moved;
       }
-      /* Cell 0 is the relative-trackpad switch: selected colors while the
-       * mode is on, like a latched modifier, so its state reads at a
-       * glance when the panel opens. */
-      const bool active = pressed || (index == 0 && square.trackpad);
-      rgba_uchar_to_float(fill, active ? colors.inner_sel : colors.inner);
+      rgba_uchar_to_float(fill, pressed ? colors.inner_sel : colors.inner);
       square_draw_box(cell, fill, outline, 0.3f * u);
-      if (index == 0) {
-        square_draw_trackpad_glyph(cell, active ? colors.text_sel : colors.text);
-      }
-      else {
-        wheel_draw_icon(square_letter_icon(index - 1),
-                        BLI_rctf_cent_x(&cell),
-                        BLI_rctf_cent_y(&cell),
-                        1.05f * u,
-                        pressed ? colors.text_sel : colors.text,
-                        pressed);
-      }
+      wheel_draw_icon(square_letter_icon(index),
+                      BLI_rctf_cent_x(&cell),
+                      BLI_rctf_cent_y(&cell),
+                      1.05f * u,
+                      pressed ? colors.text_sel : colors.text,
+                      pressed);
     }
     GPU_scissor_test(false);
   }
@@ -1269,8 +1503,7 @@ void wm_touch_overlay_positions_apply(wmWindow *win)
    * one. Cleared silently, as the handlers that saw the press are already gone. */
   square.held_buttons = 0;
   square.latched_buttons = 0;
-  square.last_tap_time[0] = square.last_tap_time[1] = 0;
-  square.unlatch_tap_time[0] = square.unlatch_tap_time[1] = 0;
+  square.last_tap_time[0] = square.last_tap_time[1] = square.last_tap_time[2] = 0;
   square.contacts.clear();
   square.letters_open = false;
   /* Trackpad mode never survives into a new context: the approved absolute
