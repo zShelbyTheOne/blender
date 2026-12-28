@@ -793,7 +793,18 @@ static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
     vk.bar_pos[0] = 10.0f * scale;
     vk.bar_pos[1] = 64.0f * scale;
   }
-  vk.bar_pos[0] = clamp_f(vk.bar_pos[0], 0.0f, max_ff(0.0f, float(win_w - bar_w)));
+  /* Clamp inside the device safe area (converted to bar coordinates). */
+  rcti safe;
+  WM_window_safe_area_calc(win, &safe);
+  const int2 native_size = WM_window_native_pixel_size(win);
+  const float safe_fac = native_size[0] > 0 ? float(win_w) / float(native_size[0]) : 1.0f;
+  const float safe_xmin = safe.xmin * safe_fac;
+  const float safe_xmax = safe.xmax * safe_fac;
+  const float safe_ymin = safe.ymin * safe_fac;
+  const float safe_ymax = safe.ymax * safe_fac;
+  vk.bar_pos[0] = clamp_f(vk.bar_pos[0],
+                          safe_xmin,
+                          max_ff(safe_xmin, safe_xmax - float(bar_w)));
   /* Lift above the phone IME: the bar is born at the bottom, exactly where the
    * keyboard opens over it. Remember where it was so closing restores it,
    * unless the user drags it while lifted. */
@@ -809,10 +820,10 @@ static void vk_bar_layout(VirtualKeyboard &vk, wmWindow *win)
   /* Free drag in every direction once the user grabs the bar: no IME floor
    * clamping it to a horizontal rail above the keyboard. */
   vk.bar_pos[1] = clamp_f(vk.bar_pos[1],
-                          vk.bar_user_placed ? 0.0f :
-                                               min_ff(ime_zone,
-                                                      max_ff(0.0f, float(win_h - bar_h))),
-                          max_ff(0.0f, float(win_h - bar_h)));
+                          vk.bar_user_placed ? safe_ymin :
+                                               min_ff(max_ff(ime_zone, safe_ymin),
+                                                      max_ff(safe_ymin, safe_ymax - float(bar_h))),
+                          max_ff(safe_ymin, safe_ymax - float(bar_h)));
   vk.rect.xmin = int(vk.bar_pos[0]);
   vk.rect.xmax = vk.rect.xmin + bar_w;
   vk.rect.ymin = int(vk.bar_pos[1]);
