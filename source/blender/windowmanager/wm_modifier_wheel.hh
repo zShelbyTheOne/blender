@@ -33,6 +33,8 @@ void wm_touch_overlay_positions_sync(wmWindowManager *wm);
 /** Restore the wheel/square/bar positions from the window's DNA after a startup
  * file is read; defaults when the file has none saved. */
 void wm_touch_overlay_positions_apply(wmWindow *win);
+/** Guarantee the mouse square after any file read (save/new/startup). */
+void wm_touch_overlay_after_file_read(wmWindow *win);
 /* `wm_virtual_keyboard.cc`: the KEYBOARD text bar position, for the two above.
  * Get returns false (and -1,-1) when the bar was never placed; set with -1,-1
  * returns it to its default place. */
