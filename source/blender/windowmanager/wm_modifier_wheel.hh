@@ -39,5 +39,7 @@ void wm_touch_overlay_after_file_read(wmWindow *win);
  * Get returns false (and -1,-1) when the bar was never placed; set with -1,-1
  * returns it to its default place. */
 bool wm_virtual_keyboard_bar_pos_get(float r_pos[2]);
+void wm_virtual_keyboard_bar_force(wmWindow *win);
+void wm_touch_keyboard_toggle(wmWindow *win);
 void wm_virtual_keyboard_bar_pos_set(const float pos[2]);
 }  // namespace blender
