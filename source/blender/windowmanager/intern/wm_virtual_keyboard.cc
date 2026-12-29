@@ -445,6 +445,8 @@ struct VirtualKeyboard {
    * focus is in Blender, through the existing Java InputConnection. The bar
    * mirrors what was typed (or the live text field, when one is editing). */
   bool bar_mode = true;
+  /** Bar opened by itself for a text/number field (Shelby 29/12/2026). */
+  bool bar_auto = false;
   /** Bar bottom-left in window pixels, -1 until first placed; kept for the session. */
   float bar_pos[2] = {-1.0f, -1.0f};
   char bar_text[512] = "";
@@ -1559,9 +1561,27 @@ static void vk_open(wmWindowManager *wm, wmWindow *win)
 
 void WM_virtual_keyboard_text_edit_begin(const wmWindow *win, const char *const *string)
 {
+  /* Automatic text bar (Shelby 29/12/2026): editing any text or number
+   * field brings the bar up by itself, no KEYBOARD tap needed. */
+  if (!g_vk.open && win != nullptr) {
+    g_vk.bar_auto = true;
+    vk_open(nullptr, const_cast<wmWindow *>(win));
+  }
   if (g_vk.open && g_vk.win == win) {
     g_vk.text_edit = string;
     vk_tag_redraw(g_vk.win);
+  }
+}
+
+void wm_virtual_keyboard_bar_force(wmWindow *win)
+{
+  /* Holding KEYBOARD forces the bar if the automatic one did not appear. */
+  if (!g_vk.open) {
+    g_vk.bar_auto = false;
+    vk_open(nullptr, win);
+  }
+  else {
+    vk_ime_show(win);
   }
 }
 
@@ -1569,6 +1589,11 @@ void WM_virtual_keyboard_text_edit_end(const wmWindow *win)
 {
   if (g_vk.text_edit != nullptr && g_vk.win == win) {
     g_vk.text_edit = nullptr;
+    if (g_vk.bar_auto) {
+      g_vk.bar_auto = false;
+      vk_close(nullptr, const_cast<wmWindow *>(win));
+      return;
+    }
     vk_tag_redraw(g_vk.win);
   }
 }
@@ -2028,7 +2053,7 @@ static wmOperatorStatus wm_virtual_keyboard_toggle_exec(bContext *C, wmOperator 
   if (win == nullptr) {
     return OPERATOR_CANCELLED;
   }
-  WM_virtual_keyboard_toggle(CTX_wm_manager(C), win);
+  wm_touch_keyboard_toggle(win);
   return OPERATOR_FINISHED;
 }
 
@@ -2037,8 +2062,8 @@ void WM_OT_virtual_keyboard_toggle(wmOperatorType *ot)
   ot->name = "Toggle Virtual Keyboard";
   ot->idname = "WM_OT_virtual_keyboard_toggle";
   ot->description =
-      "Show or hide the text bar and the phone keyboard. Typing lands letter by letter "
-      "wherever the focus is; drag the bar to move it, tap its X to close";
+      "Show or hide the command keyboard. The text bar appears by itself "
+      "when editing a text or number field; hold KEYBOARD to force it";
 
   ot->exec = wm_virtual_keyboard_toggle_exec;
   ot->poll = WM_operator_winactive;
