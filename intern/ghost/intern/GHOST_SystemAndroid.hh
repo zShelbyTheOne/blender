@@ -165,6 +165,13 @@ class GHOST_SystemAndroid : public GHOST_System {
    * button absolutely where it lands, even in trackpad mode or with a
    * button latched. -1 when no direct contact is down. */
   int32_t direct_touch_id_ = -1;
+  /* Relative cursor place saved when a direct contact lands in trackpad
+   * mode, restored when it lifts: using the globe/KEYBOARD with the
+   * finger must not move the relative cursor/marker (Shelby,
+   * 29/12/2026), and the next relative drag anchors from there. */
+  bool direct_saved_valid_ = false;
+  int32_t direct_saved_x_ = 0, direct_saved_y_ = 0;
+  float direct_saved_fx_ = 0.0f, direct_saved_fy_ = 0.0f;
   /* Latched mouse button (mouse square double-tap): while the window manager
    * reports a button latched down, another finger is the dragging finger. It
    * only moves the cursor -- the press already happened -- and it neither
