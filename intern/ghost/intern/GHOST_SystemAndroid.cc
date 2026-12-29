@@ -426,6 +426,13 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
     const int32_t y = int32_t(ghost_android_scale_input(AMotionEvent_getY(event, 0)));
     if (!window_->shouldCaptureTouch(x, y) && window_->isTouchDirectRegion(x, y)) {
       direct_touch_id_ = AMotionEvent_getPointerId(event, 0);
+      if (window_->isTouchTrackpad()) {
+        direct_saved_valid_ = true;
+        direct_saved_x_ = cursor_x_;
+        direct_saved_y_ = cursor_y_;
+        direct_saved_fx_ = cursor_fx_;
+        direct_saved_fy_ = cursor_fy_;
+      }
       touchCancelPending();
       cursor_x_ = x;
       cursor_y_ = y;
@@ -484,6 +491,25 @@ int32_t GHOST_SystemAndroid::handleMotionEvent(AInputEvent *event)
         touchSendButton(GHOST_kButtonMaskLeft, GHOST_kEventButtonUp);
       }
       direct_touch_id_ = -1;
+      if (direct_saved_valid_) {
+        /* Put the relative cursor back where it was before the direct
+         * contact: marker unmoved, next relative drag anchors here. */
+        direct_saved_valid_ = false;
+        cursor_x_ = direct_saved_x_;
+        cursor_y_ = direct_saved_y_;
+        cursor_fx_ = direct_saved_fx_;
+        cursor_fy_ = direct_saved_fy_;
+        pushEvent(std::make_unique<GHOST_EventCursor>(getMilliSeconds(),
+                                                      GHOST_kEventCursorMove,
+                                                      window_,
+                                                      cursor_x_,
+                                                      cursor_y_,
+                                                      GHOST_TABLET_DATA_NONE,
+                                                      false,
+                                                      0,
+                                                      0,
+                                                      true));
+      }
       if (count < 2) {
         pushEvent(std::make_unique<GHOST_Event>(
             getMilliSeconds(), GHOST_kEventCursorHoverClear, window_));
