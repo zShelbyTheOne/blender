@@ -348,6 +348,13 @@ struct WindowRuntime {
      * the approved base is what greets him. GHOST reads it through the
      * touch-trackpad callback. */
     bool trackpad = false;
+    /** Relative cursor marker place (window pixels, -1 = follow the
+     * event-state cursor). Frozen while a direct-touch contact (XYZ
+     * globe / KEYBOARD button) is down: using those with the finger
+     * must not move the marker, it stays where it was (Shelby,
+     * 29/12/2026). */
+    float marker_xy[2] = {-1.0f, -1.0f};
+    bool direct_active = false;
     /** Frame bottom-left in window pixels, -1 until first placed. */
     float pos[2] = {-1.0f, -1.0f};
     /** Letter panel slide offset. */
