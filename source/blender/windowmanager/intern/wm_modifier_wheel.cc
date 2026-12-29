@@ -70,6 +70,7 @@ static bke::WindowRuntime::MouseSquare::Part square_hit_test(wmWindow *win,
 static void square_send_mouse(wmWindow *win,
                               bke::WindowRuntime::MouseSquare::Part part,
                               bool press);
+static bool square_keyboard_btn_hit(wmWindow *win, const int xy[2]);
 
 static constexpr float wheel_scale = 0.9f;
 
