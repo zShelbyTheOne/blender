@@ -364,6 +364,16 @@ static bool square_direct_touch(void *user_data, int32_t x, int32_t y)
       const bool in_corner = xy[0] > region.winrct.xmax - reach * 1.6f &&
                              xy[1] > region.winrct.ymax - reach * 2.2f;
       if (dx * dx + dy * dy <= reach * reach || in_corner) {
+        /* Freeze the relative marker where it sits for the whole direct
+         * contact (Shelby, 29/12/2026): the finger orbits the globe,
+         * the marker does not follow it. Cleared on the touch button
+         * release in wm_modifier_wheel_event. */
+        auto &square = win->runtime->mouse_square;
+        if (square.marker_xy[0] < 0.0f) {
+          square.marker_xy[0] = float(win->runtime->eventstate->xy[0]);
+          square.marker_xy[1] = float(win->runtime->eventstate->xy[1]);
+        }
+        square.direct_active = true;
         return true;
       }
     }
@@ -379,8 +389,19 @@ static bool square_keyboard_btn_hit(wmWindow *win, const int xy[2])
     return false;
   }
   for (const ScrArea &area : screen->areabase) {
-    if (area.spacetype == SPACE_STATUSBAR && BLI_rcti_isect_pt_v(&area.totrct, xy)) {
-      return xy[0] < area.totrct.xmin + int(9.0f * UI_UNIT_X);
+    if (area.spacetype != SPACE_STATUSBAR) {
+      continue;
+    }
+    /* Margin around the bar: a thumb landing on the button at the very
+     * screen edge easily reports a few pixels above/below the status
+     * bar rect. Absolute touch masked a strict rect by clicking the
+     * button at the finger anyway; in relative mode the same miss
+     * clicked at the cursor instead and the button never answered
+     * (run #29 report). The zone stays the left stretch of the bar. */
+    const int margin = int(0.6f * UI_UNIT_Y);
+    if (xy[1] >= area.totrct.ymin - margin && xy[1] <= area.totrct.ymax + margin) {
+      return xy[0] >= area.totrct.xmin - margin &&
+             xy[0] < area.totrct.xmin + int(10.0f * UI_UNIT_X);
     }
   }
   return false;
@@ -607,6 +628,15 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
      * included. */
     if (cursor.is_touch && win->runtime->mouse_square.trackpad) {
       wheel_redraw(win);
+      /* The marker follows relative motion only; direct-touch motion
+       * (globe drag) leaves it where it was. */
+      auto &square = win->runtime->mouse_square;
+      if (!square.direct_active) {
+        int mxy[2] = {cursor.x, cursor.y};
+        wm_cursor_position_from_ghost_client_coords(win, &mxy[0], &mxy[1]);
+        square.marker_xy[0] = float(mxy[0]);
+        square.marker_xy[1] = float(mxy[1]);
+      }
     }
     /* Modifier wheel ignores pen input. */
     if (cursor.is_touch || cursor.tablet.Active != GHOST_kTabletModeNone) {
@@ -636,6 +666,9 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     const auto &button = *static_cast<const GHOST_TEventButtonData *>(data);
     /* Captured touch is handled by GHOST_kEventTouch, not its emulated mouse events. */
     if (button.is_touch) {
+      if (type == GHOST_kEventButtonUp) {
+        win->runtime->mouse_square.direct_active = false;
+      }
       return false;
     }
     const uint32_t mask = button.button;
@@ -1062,6 +1095,11 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
   if (!square.enabled) {
     return SquarePart::None;
   }
+  /* KEYBOARD first: neither the open panel nor the square itself may
+   * steal the status-bar button's touch where they overlap it. */
+  if (square_keyboard_btn_hit(win, xy)) {
+    return SquarePart::KeyboardBtn;
+  }
   const SquareLayout layout = square_layout(win);
   if (square.letters_open && square_rect_contains(layout.panel, xy)) {
     /* Resize handles: right edge = horizontal, bottom edge = vertical,
@@ -1099,9 +1137,6 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
   }
   if (square_rect_contains(layout.right, xy)) {
     return SquarePart::Right;
-  }
-  if (square_keyboard_btn_hit(win, xy)) {
-    return SquarePart::KeyboardBtn;
   }
   if (square_rect_contains(layout.trackpad_btn, xy)) {
     return SquarePart::Trackpad;
@@ -1380,7 +1415,11 @@ static bool square_contact(wmWindow *win,
     else if (part == SquarePart::PanelResize) {
       kb_size_save(square); /* size saves with use, like the pin */
     }
-    else if (tap && part == SquarePart::KeyboardBtn && !hold_fired) {
+    else if (phase == GHOST_TTouchPhase::Up && part == SquarePart::KeyboardBtn &&
+             !hold_fired)
+    {
+      /* No still-finger requirement: a thumb on the screen-edge button
+       * slides a few pixels, and requiring !moved ate the tap. */
       /* KEYBOARD tap toggles the command keyboard (Shelby 29/12/2026),
        * pinned or not; reopening returns to the initial place above
        * the square. Hold forces the text bar (draw loop). */
@@ -1742,8 +1781,14 @@ static void square_draw(wmWindow *win)
     /* Cursor marker: a small ring with cross ticks at the cursor, so he can
      * see where the relative cursor sits without it covering the scene. */
     const int2 size = WM_window_native_pixel_size(win);
-    const float cx = std::clamp(float(win->runtime->eventstate->xy[0]), 0.0f, float(size[0]));
-    const float cy = std::clamp(float(win->runtime->eventstate->xy[1]), 0.0f, float(size[1]));
+    const float marker_x = square.marker_xy[0] >= 0.0f ?
+                               square.marker_xy[0] :
+                               float(win->runtime->eventstate->xy[0]);
+    const float marker_y = square.marker_xy[1] >= 0.0f ?
+                               square.marker_xy[1] :
+                               float(win->runtime->eventstate->xy[1]);
+    const float cx = std::clamp(marker_x, 0.0f, float(size[0]));
+    const float cy = std::clamp(marker_y, 0.0f, float(size[1]));
     const float r = 0.38f * u;
     float col[4];
     rgba_uchar_to_float(col, colors.text_sel);
