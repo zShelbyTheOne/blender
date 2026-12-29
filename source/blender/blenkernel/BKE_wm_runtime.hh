@@ -296,7 +296,9 @@ struct WindowRuntime {
       Letter,
       LockMiddle,
       Pin,
-      PanelBar
+      PanelBar,
+      PanelResize,
+      KeyboardBtn
     };
     struct Contact {
       uint64_t device, id;
@@ -316,6 +318,9 @@ struct WindowRuntime {
       float wheel_accum = 0.0f;
       /** Keyboard panel position when this contact landed (panel drag). */
       float kb_origin[2] = {0.0f, 0.0f};
+      float kb_size_origin[2] = {1.0f, 1.0f};
+      int resize_mode = 0; /* 1 horizontal, 2 vertical, 3 diagonal */
+      bool hold_fired = false;
       /** Next key-repeat time while a keyboard-panel key is held. */
       uint64_t next_repeat = 0;
     };
@@ -331,6 +336,9 @@ struct WindowRuntime {
     /** Panel bottom-left in window pixels, -1 until first placed. Not
      * saved: reopening returns it to its initial place. */
     float kb_pos[2] = {-1.0f, -1.0f};
+    /** Panel size scale (x,y), saves with use like the pin (Shelby
+     * 29/12/2026); position is never saved. */
+    float kb_scale[2] = {1.0f, 1.0f};
     bool kb_caps = false;
     bool kb_numlock = true;
     /** Relative trackpad mode (Shelby, 27/12/2026): one finger moves the
