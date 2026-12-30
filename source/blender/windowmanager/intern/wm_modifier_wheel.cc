@@ -278,9 +278,10 @@ static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
   if (wm_virtual_keyboard_bar_capture(win, xy)) {
     return true;
   }
-  if (win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy)) {
-    return true;
-  }
+  /* KEYBOARD is NOT captured (run #31): capture is what kept it dead in
+   * relative mode while the XYZ globe, on the GHOST direct-touch path,
+   * answered the finger. It goes through square_direct_touch below,
+   * exactly like the globe. */
   if (wheel_hit_test(win->runtime->modifier_wheel, xy) != Button::None) {
     return true;
   }
@@ -335,6 +336,20 @@ static bool square_direct_touch(void *user_data, int32_t x, int32_t y)
   }
   wm_cursor_position_from_ghost_client_coords(win, &x, &y);
   const int xy[2] = {x, y};
+  /* KEYBOARD button, same direct path as the globe (Shelby, 30/12/2026:
+   * "era pra ser clicavel que nem o gizmo xyz"). GHOST presses the left
+   * button absolutely at the finger, the native status-bar button gets
+   * the click and its operator toggles the command keyboard, relative
+   * mode on or off, any workspace. Marker frozen like the globe. */
+  if (win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy)) {
+    auto &square = win->runtime->mouse_square;
+    if (square.marker_xy[0] < 0.0f) {
+      square.marker_xy[0] = float(win->runtime->eventstate->xy[0]);
+      square.marker_xy[1] = float(win->runtime->eventstate->xy[1]);
+    }
+    square.direct_active = true;
+    return true;
+  }
   const bScreen *screen = WM_window_get_active_screen(win);
   if (!screen) {
     return false;
@@ -381,31 +396,25 @@ static bool square_direct_touch(void *user_data, int32_t x, int32_t y)
   return false;
 }
 
-/** KEYBOARD status-bar button zone, captured as its own contact. */
-static bool square_keyboard_btn_hit(wmWindow *win, const int xy[2])
+/** KEYBOARD button zone: the bottom-left corner of the window, where the
+ * rectangular KEYBOARD button sits in every workspace. Deliberately not
+ * derived from the status-bar area rect: that derivation is what the
+ * captured-contact path used through runs #28-#30 and the button stayed
+ * dead in relative mode on the G30 while the globe (corner box, direct
+ * path) worked. Generous like the globe corner box; a finger landing
+ * just beside the button clicks the status bar there and nothing else. */
+static bool square_keyboard_btn_hit(wmWindow * /*win*/, const int xy[2])
 {
-  const bScreen *screen = WM_window_get_active_screen(win);
-  if (!screen) {
-    return false;
-  }
-  for (const ScrArea &area : screen->areabase) {
-    if (area.spacetype != SPACE_STATUSBAR) {
-      continue;
-    }
-    /* Margin around the bar: a thumb landing on the button at the very
-     * screen edge easily reports a few pixels above/below the status
-     * bar rect. Absolute touch masked a strict rect by clicking the
-     * button at the finger anyway; in relative mode the same miss
-     * clicked at the cursor instead and the button never answered
-     * (run #29 report). The zone stays the left stretch of the bar. */
-    const int margin = int(0.6f * UI_UNIT_Y);
-    if (xy[1] >= area.totrct.ymin - margin && xy[1] <= area.totrct.ymax + margin) {
-      return xy[0] >= area.totrct.xmin - margin &&
-             xy[0] < area.totrct.xmin + int(10.0f * UI_UNIT_X);
-    }
-  }
-  return false;
+  return xy[0] >= 0 && xy[0] < int(11.0f * UI_UNIT_X) && xy[1] >= 0 &&
+         xy[1] < int(2.4f * UI_UNIT_Y);
 }
+
+/* KEYBOARD direct press tracking: tap lets the native button toggle the
+ * command keyboard; holding 500ms forces the text bar instead and the
+ * release is consumed so the operator does not also toggle. */
+static uint64_t kb_btn_down_time = 0;
+static bool kb_btn_down = false;
+static bool kb_btn_hold_fired = false;
 
 void wm_modifier_wheel_init(wmWindow *win)
 {
@@ -666,8 +675,26 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     const auto &button = *static_cast<const GHOST_TEventButtonData *>(data);
     /* Captured touch is handled by GHOST_kEventTouch, not its emulated mouse events. */
     if (button.is_touch) {
+      const int xy[2] = {win->runtime->eventstate->xy[0],
+                         win->runtime->eventstate->xy[1]};
+      if (type == GHOST_kEventButtonDown &&
+          win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy))
+      {
+        kb_btn_down = true;
+        kb_btn_hold_fired = false;
+        kb_btn_down_time = time;
+      }
       if (type == GHOST_kEventButtonUp) {
         win->runtime->mouse_square.direct_active = false;
+        if (kb_btn_down) {
+          kb_btn_down = false;
+          if (kb_btn_hold_fired) {
+            /* Hold already forced the text bar: swallow the release so
+             * the native KEYBOARD operator does not also toggle. */
+            kb_btn_hold_fired = false;
+            return true;
+          }
+        }
       }
       return false;
     }
@@ -1095,11 +1122,7 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
   if (!square.enabled) {
     return SquarePart::None;
   }
-  /* KEYBOARD first: neither the open panel nor the square itself may
-   * steal the status-bar button's touch where they overlap it. */
-  if (square_keyboard_btn_hit(win, xy)) {
-    return SquarePart::KeyboardBtn;
-  }
+  /* KEYBOARD is direct-touch, not captured (run #31): no part here. */
   const SquareLayout layout = square_layout(win);
   if (square.letters_open && square_rect_contains(layout.panel, xy)) {
     /* Resize handles: right edge = horizontal, bottom edge = vertical,
@@ -1671,14 +1694,12 @@ static void square_draw(wmWindow *win)
 
   /* Holding KEYBOARD forces the text bar if the automatic one did not
    * appear; the draw loop is the clock, holding still emits no events. */
-  for (Square::Contact &contact : square.contacts) {
-    if (contact.part == SquarePart::KeyboardBtn && !contact.hold_fired) {
-      wheel_redraw(win);
-      const uint64_t now = GHOST_ISystem::getSystem()->getMilliSeconds();
-      if (now - contact.down_time >= 500) {
-        contact.hold_fired = true;
-        wm_virtual_keyboard_bar_force(win);
-      }
+  if (kb_btn_down && !kb_btn_hold_fired) {
+    wheel_redraw(win);
+    const uint64_t now = GHOST_ISystem::getSystem()->getMilliSeconds();
+    if (now - kb_btn_down_time >= 500) {
+      kb_btn_hold_fired = true;
+      wm_virtual_keyboard_bar_force(win);
     }
   }
   if (square.letters_open) {
