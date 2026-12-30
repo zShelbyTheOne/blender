@@ -275,6 +275,9 @@ static bool wheel_capture_touch(void *user_data, int32_t x, int32_t y)
   const int xy[2] = {x, y};
   /* The text bar too: without capture its drags fell through as emulated
    * middle-button orbiting and its tap only reported on release. */
+  if (win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy)) {
+    return true;
+  }
   if (wm_virtual_keyboard_bar_capture(win, xy)) {
     return true;
   }
@@ -336,20 +339,8 @@ static bool square_direct_touch(void *user_data, int32_t x, int32_t y)
   }
   wm_cursor_position_from_ghost_client_coords(win, &x, &y);
   const int xy[2] = {x, y};
-  /* KEYBOARD button, same direct path as the globe (Shelby, 30/12/2026:
-   * "era pra ser clicavel que nem o gizmo xyz"). GHOST presses the left
-   * button absolutely at the finger, the native status-bar button gets
-   * the click and its operator toggles the command keyboard, relative
-   * mode on or off, any workspace. Marker frozen like the globe. */
-  if (win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy)) {
-    auto &square = win->runtime->mouse_square;
-    if (square.marker_xy[0] < 0.0f) {
-      square.marker_xy[0] = float(win->runtime->eventstate->xy[0]);
-      square.marker_xy[1] = float(win->runtime->eventstate->xy[1]);
-    }
-    square.direct_active = true;
-    return true;
-  }
+  /* KEYBOARD is not direct-touch anymore (run #33): see square_hit_test.
+   * Only the XYZ globe uses this absolute-press path. */
   const bScreen *screen = WM_window_get_active_screen(win);
   if (!screen) {
     return false;
@@ -409,12 +400,6 @@ static bool square_keyboard_btn_hit(wmWindow * /*win*/, const int xy[2])
          xy[1] < int(2.4f * UI_UNIT_Y);
 }
 
-/* KEYBOARD direct press tracking: tap lets the native button toggle the
- * command keyboard; holding 500ms forces the text bar instead and the
- * release is consumed so the operator does not also toggle. */
-static uint64_t kb_btn_down_time = 0;
-static bool kb_btn_down = false;
-static bool kb_btn_hold_fired = false;
 /* Middle latch temporarily released for a direct-touch contact
  * (KEYBOARD/globe): with the middle button held, the orbit modal ate
  * the KEYBOARD click and mirrored the camera instead of opening the
@@ -681,15 +666,6 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
     const auto &button = *static_cast<const GHOST_TEventButtonData *>(data);
     /* Captured touch is handled by GHOST_kEventTouch, not its emulated mouse events. */
     if (button.is_touch) {
-      const int xy[2] = {win->runtime->eventstate->xy[0],
-                         win->runtime->eventstate->xy[1]};
-      if (type == GHOST_kEventButtonDown &&
-          win->runtime->mouse_square.enabled && square_keyboard_btn_hit(win, xy))
-      {
-        kb_btn_down = true;
-        kb_btn_hold_fired = false;
-        kb_btn_down_time = time;
-      }
       if (type == GHOST_kEventButtonDown && button.button == GHOST_kButtonMaskLeft &&
           win->runtime->mouse_square.direct_active &&
           (win->runtime->mouse_square.latched_buttons & 4u) != 0)
@@ -699,15 +675,6 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
       }
       if (type == GHOST_kEventButtonUp) {
         win->runtime->mouse_square.direct_active = false;
-        if (kb_btn_down) {
-          kb_btn_down = false;
-          if (kb_btn_hold_fired) {
-            /* Hold already forced the text bar: swallow the release so
-             * the native KEYBOARD operator does not also toggle. */
-            kb_btn_hold_fired = false;
-            return true;
-          }
-        }
       }
       return false;
     }
@@ -1134,7 +1101,18 @@ static SquarePart square_hit_test(wmWindow *win, const int xy[2], int *r_letter)
   if (!square.enabled) {
     return SquarePart::None;
   }
-  /* KEYBOARD is direct-touch, not captured (run #31): no part here. */
+  /* KEYBOARD button: captured contact, highest priority (run #33).
+   * The direct-touch press used in #31/#32 jumped the cursor diagonally
+   * from the relative marker to the finger while the latched middle
+   * button was still pressed, so the orbit modal rotated the camera
+   * before the temporary middle release was handled, and the native
+   * button only toggled with difficulty (Shelby 30/12/2026). A captured
+   * contact emits no cursor move and no mouse press at all: tap toggles
+   * the command keyboard in square_contact, hold forces the text bar,
+   * in any mode, with the marker and camera untouched. */
+  if (square_keyboard_btn_hit(win, xy)) {
+    return SquarePart::KeyboardBtn;
+  }
   const SquareLayout layout = square_layout(win);
   if (square.letters_open && square_rect_contains(layout.panel, xy)) {
     /* Resize handles: right edge = horizontal, bottom edge = vertical,
@@ -1743,12 +1721,14 @@ static void square_draw(wmWindow *win)
   }
   /* Holding KEYBOARD forces the text bar if the automatic one did not
    * appear; the draw loop is the clock, holding still emits no events. */
-  if (kb_btn_down && !kb_btn_hold_fired) {
-    wheel_redraw(win);
-    const uint64_t now = GHOST_ISystem::getSystem()->getMilliSeconds();
-    if (now - kb_btn_down_time >= 500) {
-      kb_btn_hold_fired = true;
-      wm_virtual_keyboard_bar_force(win);
+  for (Square::Contact &contact : square.contacts) {
+    if (contact.part == SquarePart::KeyboardBtn && !contact.hold_fired) {
+      wheel_redraw(win);
+      const uint64_t now = GHOST_ISystem::getSystem()->getMilliSeconds();
+      if (now - contact.down_time >= 500) {
+        contact.hold_fired = true;
+        wm_virtual_keyboard_bar_force(win);
+      }
     }
   }
   if (square.letters_open) {
