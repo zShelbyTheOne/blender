@@ -415,6 +415,12 @@ static bool square_keyboard_btn_hit(wmWindow * /*win*/, const int xy[2])
 static uint64_t kb_btn_down_time = 0;
 static bool kb_btn_down = false;
 static bool kb_btn_hold_fired = false;
+/* Middle latch temporarily released for a direct-touch contact
+ * (KEYBOARD/globe): with the middle button held, the orbit modal ate
+ * the KEYBOARD click and mirrored the camera instead of opening the
+ * keyboard (Shelby 30/12/2026, scroll lock + relative mode). Re-pressed
+ * from the draw loop, after the release event has been handled. */
+static bool direct_repress_middle = false;
 
 void wm_modifier_wheel_init(wmWindow *win)
 {
@@ -684,6 +690,13 @@ bool wm_modifier_wheel_event(wmWindowManager *wm,
         kb_btn_hold_fired = false;
         kb_btn_down_time = time;
       }
+      if (type == GHOST_kEventButtonDown && button.button == GHOST_kButtonMaskLeft &&
+          win->runtime->mouse_square.direct_active &&
+          (win->runtime->mouse_square.latched_buttons & 4u) != 0)
+      {
+        square_send_mouse(win, bke::WindowRuntime::MouseSquare::Part::Scroll, false);
+        direct_repress_middle = true;
+      }
       if (type == GHOST_kEventButtonUp) {
         win->runtime->mouse_square.direct_active = false;
         if (kb_btn_down) {
@@ -866,7 +879,7 @@ static float2 square_frame_size()
   /* Scroll slider + gap + the two approved 2.2u-wide click columns +
    * gap + the middle-lock strip on the right (Shelby, 28/12/2026), and
    * bottom squares + clicks + half-height locks stacked with gaps. */
-  return {6.8f * u, 6.425f * u};
+  return {7.3f * u, 6.925f * u};
 }
 
 static void square_clamp(wmWindow *win)
@@ -913,13 +926,15 @@ static SquareLayout square_layout(wmWindow *win)
   square_clamp(win);
   const Square &square = win->runtime->mouse_square;
   const float u = square_unit();
-  const float pad = 0.35f * u, gap = 0.3f * u;
+  const float pad = 0.6f * u, gap = 0.3f * u;
   const float2 size = square_frame_size();
   const float x = square.pos[0], y = square.pos[1];
   /* Click squares keep their approved size; every other button derives
    * from it (locks half its height, bottom row the same square). */
   const float btn_w = 2.2f * u, btn_h = 2.05f * u, lock_h = btn_h * 0.5f;
-  const float col_x = x + pad + 1.1f * u + gap;
+  const float col_x = x + pad;
+  const float scroll_x = col_x + btn_w + gap;
+  const float col2_x = scroll_x + 1.1f * u + gap;
   const float bottom_y = y + pad;
   const float click_y = bottom_y + btn_h + gap;
   const float lock_y = click_y + btn_h + gap;
@@ -927,19 +942,16 @@ static SquareLayout square_layout(wmWindow *win)
   layout.pad = pad;
   layout.gap = gap;
   layout.frame = {x, x + size.x, y, y + size.y};
-  layout.scroll_bar = {x + pad, x + pad + 1.1f * u, y + pad, y + size.y - pad};
+  layout.scroll_bar = {scroll_x, scroll_x + 1.1f * u, y + pad, y + size.y - pad};
   layout.lock_left = {col_x, col_x + btn_w, lock_y, lock_y + lock_h};
-  layout.lock_right = {col_x + btn_w + gap, col_x + 2.0f * btn_w + gap, lock_y, lock_y + lock_h};
+  layout.lock_right = {col2_x, col2_x + btn_w, lock_y, lock_y + lock_h};
   layout.left = {col_x, col_x + btn_w, click_y, click_y + btn_h};
-  layout.right = {col_x + btn_w + gap, col_x + 2.0f * btn_w + gap, click_y, click_y + btn_h};
+  layout.right = {col2_x, col2_x + btn_w, click_y, click_y + btn_h};
   layout.letters = {col_x, col_x + btn_w, bottom_y, bottom_y + btn_h};
   /* Scroll lock moved into the old panel button's square (Shelby
    * 29/12/2026); the right strip is gone, frame narrower. */
   layout.lock_middle = layout.letters;
-  layout.trackpad_btn = {col_x + btn_w + gap,
-                         col_x + 2.0f * btn_w + gap,
-                         bottom_y,
-                         bottom_y + btn_h};
+  layout.trackpad_btn = {col2_x, col2_x + btn_w, bottom_y, bottom_y + btn_h};
   /* 100% keyboard panel: its own movable window, not glued to the square.
    * Key unit fits the safe width (22.8 units of keys) and height, capped
    * so keys stay as large as the compact format allows on the phone. */
@@ -1188,12 +1200,22 @@ static void square_send_mouse(wmWindow *win, const SquarePart part, const bool p
  * modifier wheel's latched Ctrl/Alt/Shift carried along. */
 static void square_send_wheel(wmWindow *win, const bool up)
 {
+  /* Middle latched (orbit modal running) swallowed the wheel notch:
+   * Shelby 30/12/2026, scroll lock on + slider drag must still zoom.
+   * Let the middle button go for the notch, press it back after. */
+  const bool middle_latched = (win->runtime->mouse_square.latched_buttons & 4u) != 0;
+  if (middle_latched) {
+    square_send_mouse(win, SquarePart::Scroll, false);
+  }
   wmEvent event = *win->runtime->eventstate;
   event.type = up ? WHEELUPMOUSE : WHEELDOWNMOUSE;
   event.val = KM_PRESS;
   event.flag = eWM_EventFlag(0);
   event.utf8_buf[0] = '\0';
   WM_event_add(win, &event);
+  if (middle_latched) {
+    square_send_mouse(win, SquarePart::Scroll, true);
+  }
 }
 
 /** Send one keyboard-panel key press/release. Copying the event state
@@ -1626,12 +1648,32 @@ static void square_draw(wmWindow *win)
   const float u = square_unit();
 
   GPU_blend(GPU_BLEND_ALPHA);
-  square_draw_box(layout.frame, frame_fill, outline, 0.45f * u);
+  /* Bigger backing panel, transparent so the model shows behind it
+   * (Shelby 30/12/2026); buttons keep the modifier wheel's visual and
+   * their exact format/size. The wide transparent margin is also the
+   * drag grip: moving the square by it is as easy as moving the wheel. */
+  float square_frame_fill[4] = {frame_fill[0], frame_fill[1], frame_fill[2], 0.35f};
+  square_draw_box(layout.frame, square_frame_fill, outline, 0.45f * u);
+  const auto part_pressed = [&](const SquarePart part) {
+    bool pressed = false;
+    for (const Square::Contact &contact : square.contacts) {
+      pressed |= contact.part == part && !contact.moved;
+    }
+    return pressed;
+  };
+  const auto wheel_fill = [&](float out[4], const bool active, const SquarePart part) {
+    rgba_uchar_to_float(out, active ? colors.inner_sel : colors.inner);
+    if (part_pressed(part)) {
+      for (int i = 0; i < 3; i++) {
+        out[i] = std::min(out[i] + 0.08f, 1.0f);
+      }
+    }
+  };
 
   /* Scroll slider: drag rolls, tap is the middle click. The middle
    * latch lives on the right strip, highlighted while latched. */
   const bool middle_latched = (square.latched_buttons & 4u) != 0;
-  rgba_uchar_to_float(fill, colors.inner);
+  wheel_fill(fill, middle_latched, SquarePart::Scroll);
   square_draw_box(layout.scroll_bar, fill, outline, 0.35f * u);
   square_draw_scroll_lines(square, layout.scroll_bar, colors.text);
 
@@ -1639,13 +1681,14 @@ static void square_draw(wmWindow *win)
   const struct {
     rctf rect;
     uint32_t bit;
+    SquarePart part;
   } locks[] = {
-      {layout.lock_left, 1u},
-      {layout.lock_right, 2u},
+      {layout.lock_left, 1u, SquarePart::LockLeft},
+      {layout.lock_right, 2u, SquarePart::LockRight},
   };
   for (const auto &lock : locks) {
     const bool latched = (square.latched_buttons & lock.bit) != 0;
-    rgba_uchar_to_float(fill, latched ? colors.inner_sel : colors.inner);
+    wheel_fill(fill, latched, lock.part);
     square_draw_box(lock.rect, fill, outline, 0.3f * u);
     square_draw_lock_glyph(lock.rect, latched ? colors.text_sel : colors.text, latched);
   }
@@ -1662,7 +1705,7 @@ static void square_draw(wmWindow *win)
     /* Held includes latched: a locked button stays in the selected
      * colors after the finger lifts, exactly like a latched Ctrl/Alt/Shift. */
     const bool held = (square.held_buttons & (button.part == SquarePart::Left ? 1u : 2u)) != 0;
-    rgba_uchar_to_float(fill, held ? colors.inner_sel : colors.inner);
+    wheel_fill(fill, held, button.part);
     square_draw_box(button.rect, fill, outline, 0.35f * u);
     /* Center by the glyphs' own geometry, not by eye: in the 1800 viewBox,
      * mouse_lmb spans x 100..1200 (center 650) and mouse_rmb x 200..1300
@@ -1682,16 +1725,22 @@ static void square_draw(wmWindow *win)
    * letters highlighted while the panel is open, trackpad while the
    * relative mode is on. */
   /* Bottom-left square: the scroll lock, same size as the clicks. */
-  rgba_uchar_to_float(fill, middle_latched ? colors.inner_sel : colors.inner);
+  wheel_fill(fill, middle_latched, SquarePart::LockMiddle);
   square_draw_box(layout.lock_middle, fill, outline, 0.35f * u);
   square_draw_lock_glyph(layout.lock_middle,
                          middle_latched ? colors.text_sel : colors.text,
                          middle_latched);
-  rgba_uchar_to_float(fill, square.trackpad ? colors.inner_sel : colors.inner);
+  wheel_fill(fill, square.trackpad, SquarePart::Trackpad);
   square_draw_box(layout.trackpad_btn, fill, outline, 0.35f * u);
   square_draw_trackpad_glyph(layout.trackpad_btn,
                              square.trackpad ? colors.text_sel : colors.text);
 
+  if (direct_repress_middle && !square.direct_active) {
+    direct_repress_middle = false;
+    if ((square.latched_buttons & 4u) != 0) {
+      square_send_mouse(win, SquarePart::Scroll, true);
+    }
+  }
   /* Holding KEYBOARD forces the text bar if the automatic one did not
    * appear; the draw loop is the clock, holding still emits no events. */
   if (kb_btn_down && !kb_btn_hold_fired) {
