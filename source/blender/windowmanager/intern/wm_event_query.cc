@@ -412,7 +412,11 @@ int WM_event_drag_threshold(const wmEvent *event)
     /* Using the previous type is important is we want to check the last pressed/released button,
      * The `event->type` would include #MOUSEMOVE which is always the case when dragging
      * and does not help us know which threshold to use. */
-    if (WM_event_is_tablet(event)) {
+    /* Touch uses the tablet threshold: a finger tap jitters more than a
+     * mouse click, and with the mouse threshold tapping an axis ball of
+     * the navigation gizmo turned into a rotate drag instead of snapping
+     * the view to that axis (Shelby 30/12/2026). */
+    if (WM_event_is_tablet(event) || (event->flag & WM_EVENT_TOUCH)) {
       drag_threshold = U.drag_threshold_tablet;
     }
     else {
