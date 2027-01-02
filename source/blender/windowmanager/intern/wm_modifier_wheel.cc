@@ -1178,11 +1178,18 @@ static void square_send_mouse(wmWindow *win, const SquarePart part, const bool p
  * modifier wheel's latched Ctrl/Alt/Shift carried along. */
 static void square_send_wheel(wmWindow *win, const bool up)
 {
-  /* Middle latched (orbit modal running) swallowed the wheel notch:
-   * Shelby 30/12/2026, scroll lock on + slider drag must still zoom.
-   * Let the middle button go for the notch, press it back after. */
-  const bool middle_latched = (win->runtime->mouse_square.latched_buttons & 4u) != 0;
-  if (middle_latched) {
+  /* A latched button's modal swallowed the wheel notch: middle latched
+   * (orbit) Shelby 30/12/2026, left latched sculpting 02/01/2027 --
+   * slider drag must still zoom without dropping the latch. Let every
+   * latched button go for the notch, press them back after. */
+  const uint32_t latched = win->runtime->mouse_square.latched_buttons;
+  if (latched & 1u) {
+    square_send_mouse(win, SquarePart::Left, false);
+  }
+  if (latched & 2u) {
+    square_send_mouse(win, SquarePart::Right, false);
+  }
+  if (latched & 4u) {
     square_send_mouse(win, SquarePart::Scroll, false);
   }
   wmEvent event = *win->runtime->eventstate;
@@ -1191,7 +1198,13 @@ static void square_send_wheel(wmWindow *win, const bool up)
   event.flag = eWM_EventFlag(0);
   event.utf8_buf[0] = '\0';
   WM_event_add(win, &event);
-  if (middle_latched) {
+  if (latched & 1u) {
+    square_send_mouse(win, SquarePart::Left, true);
+  }
+  if (latched & 2u) {
+    square_send_mouse(win, SquarePart::Right, true);
+  }
+  if (latched & 4u) {
     square_send_mouse(win, SquarePart::Scroll, true);
   }
 }
