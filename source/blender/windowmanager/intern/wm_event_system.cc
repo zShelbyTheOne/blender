@@ -3187,6 +3187,32 @@ static eHandlerActionFlag wm_handlers_do_keymap_with_keymap_handler(
   eHandlerActionFlag action = WM_HANDLER_CONTINUE;
 
   const ARegion *region = CTX_wm_region(C);
+#ifdef __ANDROID__
+  /* XYZ globe direct touch (Shelby 02/01/2027): in brush modes
+   * (Sculpting, paint, 2D Animation) the region keymaps run before the
+   * gizmo handler, so a tap on an axis ball died in the brush (pen-mode
+   * BREAK below, or stroke start with touch drawing on) and the snap
+   * never fired. A touch press in the globe corner -- same box as
+   * square_direct_touch in wm_modifier_wheel.cc -- skips the region
+   * keymaps so the gizmo handler later in the queue gets the press:
+   * tap snaps to the axis view, drag orbits. Brush outside the corner
+   * is untouched. */
+  if (keymap && (event->flag & WM_EVENT_TOUCH) && event->type == LEFTMOUSE &&
+      event->val == KM_PRESS && CTX_wm_region_view3d(C) &&
+      handlers == &region->runtime->handlers)
+  {
+    const float radius = (U.gizmo_size_navigate_v3d * 0.5f) * UI_SCALE_FAC;
+    const float cx = region->winrct.xmax - UI_SCALE_FAC * (10.0f + U.gizmo_size_navigate_v3d * 0.5f);
+    const float cy = region->winrct.ymax - UI_SCALE_FAC * (10.0f + U.gizmo_size_navigate_v3d * 0.5f);
+    const float dx = event->xy[0] - cx, dy = event->xy[1] - cy;
+    const float reach = radius * 1.7f;
+    const bool in_corner = event->xy[0] > region->winrct.xmax - reach * 1.6f &&
+                           event->xy[1] > region->winrct.ymax - reach * 2.2f;
+    if (dx * dx + dy * dy <= reach * reach || in_corner) {
+      return WM_HANDLER_CONTINUE;
+    }
+  }
+#endif
   if (keymap && (event->flag & WM_EVENT_TOUCH) && event->type == LEFTMOUSE &&
       !(U.tablet_flag & USER_TABLET_TOUCH_DRAWING) && CTX_wm_region_view3d(C) &&
       handlers == &region->runtime->handlers)
